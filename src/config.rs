@@ -5,7 +5,7 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -24,11 +24,13 @@ pub struct ServerConfig {
     pub rendezvous_public_port: Option<u16>,
     pub network: Ipv4Net,
     pub derp_url: Option<Url>,
+    pub rooms_file: Option<PathBuf>,
+    pub room_creation_token: Option<Value32>,
     #[serde(default)]
     pub members: Vec<Member>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Member {
     pub name: String,
@@ -56,40 +58,57 @@ impl ServerConfig {
             ensure!(url.path() == "/", "derp_url must be the relay origin");
         }
 
-        let mut addresses = HashSet::new();
-        let mut keys = HashSet::new();
-        let mut tokens = HashSet::new();
-        for member in &self.members {
-            validate_name(&member.name)?;
+        if let Some(token) = self.room_creation_token {
             ensure!(
-                self.network.contains(&member.address)
-                    && member.address != self.network.network()
-                    && member.address != self.network.broadcast(),
-                "invalid address for member {}",
-                member.name
+                self.rooms_file.is_some(),
+                "room_creation_token requires rooms_file"
             );
-            ensure!(addresses.insert(member.address), "duplicate member address");
-            ensure!(
-                member.key.0 != [0; 32] && member.derp_key.0 != [0; 32],
-                "member keys must be nonzero"
-            );
-            ensure!(
-                keys.insert(member.key) && keys.insert(member.derp_key),
-                "duplicate member key"
-            );
-            ensure!(
-                member.token.0 != [0; 32] && tokens.insert(member.token),
-                "zero or duplicate member token"
-            );
+            ensure!(token.0 != [0; 32], "room_creation_token must be nonzero");
         }
-        Ok(())
+        validate_members(self.network, &self.members)
     }
+}
+
+/// Check static and automatically enrolled devices together for allocation conflicts.
+pub(crate) fn validate_members<'a>(
+    network: Ipv4Net,
+    members: impl IntoIterator<Item = &'a Member>,
+) -> Result<()> {
+    let mut addresses = HashSet::new();
+    let mut keys = HashSet::new();
+    let mut tokens = HashSet::new();
+    for member in members {
+        validate_name(&member.name)?;
+        ensure!(
+            network.contains(&member.address)
+                && member.address != network.network()
+                && member.address != network.broadcast(),
+            "invalid address for member {}",
+            member.name
+        );
+        ensure!(addresses.insert(member.address), "duplicate member address");
+        ensure!(
+            member.key.0 != [0; 32] && member.derp_key.0 != [0; 32],
+            "member keys must be nonzero"
+        );
+        ensure!(
+            keys.insert(member.key) && keys.insert(member.derp_key),
+            "duplicate member key"
+        );
+        ensure!(
+            member.token.0 != [0; 32] && tokens.insert(member.token),
+            "zero or duplicate member token"
+        );
+    }
+    Ok(())
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientConfig {
     pub coordinator: Url,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
     pub private_key: Value32,
     pub derp_private_key: Value32,
     pub token: Value32,
@@ -103,6 +122,7 @@ impl ClientConfig {
         validate_url(&coordinator, false)?;
         Ok(Self {
             coordinator,
+            device_name: None,
             private_key: Value32::random()?,
             derp_private_key: Value32::random()?,
             token: Value32::random()?,
@@ -113,6 +133,9 @@ impl ClientConfig {
 
     pub fn validate(&self) -> Result<()> {
         validate_url(&self.coordinator, false)?;
+        if let Some(name) = &self.device_name {
+            validate_name(name)?;
+        }
         ensure!(
             self.private_key.0 != [0; 32]
                 && self.derp_private_key.0 != [0; 32]

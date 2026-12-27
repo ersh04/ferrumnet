@@ -33,6 +33,11 @@ enum Command {
         #[arg(long, default_value = "client.toml")]
         config: PathBuf,
     },
+    /// Create, join, list, or leave rooms on a coordinator.
+    Room {
+        #[command(subcommand)]
+        command: client::rooms::Command,
+    },
     /// Connect to the network and run until interrupted.
     Up {
         #[arg(long, default_value = "client.toml")]
@@ -74,6 +79,7 @@ async fn main() -> Result<()> {
             print!("{entry}");
             Ok(())
         }
+        Command::Room { command } => command.run().await,
         Command::Up { config } => {
             init_logging();
             client::run(config::read(&config)?).await

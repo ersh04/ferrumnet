@@ -1,6 +1,6 @@
 # FerrumNet
 
-FerrumNet is an open-source IPv4 virtual network for games, local services, and connectivity between computers. It includes a coordinator and a command-line client written in Rust. The coordinator authenticates members and helps devices find one another. Clients connect directly over UDP and encrypt traffic with [BoringTun](https://github.com/cloudflare/boringtun). If the direct path becomes unavailable, clients fall back to standard [DERP](https://github.com/tailscale/tailscale/tree/main/derp) and switch back when UDP recovers.
+FerrumNet is an open-source IPv4 virtual network for games, local services, and connectivity between computers. It includes a coordinator and a command-line client written in Rust. The coordinator enrolls devices from room invitations, assigns IP addresses, and helps members of shared rooms find one another. Clients connect directly over UDP and encrypt traffic with [BoringTun](https://github.com/cloudflare/boringtun). If the direct path becomes unavailable, clients fall back to standard [DERP](https://github.com/tailscale/tailscale/tree/main/derp) and switch back when UDP recovers.
 
 ## Build
 
@@ -50,11 +50,11 @@ Point the coordinator's DNS name to your server. A reverse proxy handles HTTPS, 
 
 If NAT port forwarding exposes a different public UDP port, set `rendezvous_public_port` to that number. Forward UDP traffic directly to the coordinator. You can use `http://127.0.0.1:8080` to test a client on the coordinator host. Use HTTPS for connections from other computers.
 
-This Caddyfile publishes the health check and synchronization API while keeping the DERP admission endpoint internal. [Caddy documentation](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy)
+This Caddyfile publishes the health check, synchronization, and room APIs while keeping the DERP admission endpoint internal. [Caddy documentation](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy)
 
 ```caddyfile
 coord.example.com {
-    @public path /health /v1/sync
+    @public path /health /v1/sync /v1/rooms
     handle @public {
         reverse_proxy 127.0.0.1:8080
     }
@@ -65,18 +65,16 @@ coord.example.com {
 }
 ```
 
-### 2. Enroll the clients
+By default, the example enables rooms and stores their invitations, device credentials, and assigned IP addresses in `config/rooms.toml`. The coordinator must be able to write to the directory containing this file. Keep the state file and configuration out of Git and restrict access to them.
 
-Run the following command on the first computer. The name appears in the logs. The network administrator assigns a unique address to each device.
+For a new server with no enrolled devices, generate a room creation token on the coordinator before starting it.
 
 ```sh
-mkdir -p config
-./target/release/ferrumnet init --coordinator https://coord.example.com --name alice --address 172.30.240.2 --config config/alice.toml
+umask 077
+./target/release/ferrumnet-server room-key > config/room-creation.key
 ```
 
-On the second computer, create a separate configuration with the name `bob` and address `172.30.240.3`. On Windows, use `.\target\release\ferrumnet.exe` and create the `config` directory in PowerShell.
-
-Each `init` invocation saves two private keys and a token in the local configuration file. It prints a `[[members]]` block containing the public keys, address, and token. Send the administrator **only the printed block** over a secure channel. The administrator appends it to the server's TOML file. Keep both configuration files outside Git and restrict access to them. Use a separate client configuration for each device. On Unix, `init` creates it with `0600` permissions. On Windows, store it in a profile directory accessible to the owner and administrators.
+Set `room_creation_token` to the generated value near the top of `config/server.toml`. Only the operator creating the first room needs this token. Once a device is enrolled, it can create its own rooms using its client configuration. An existing manually enrolled device can create the first room without a separate creation token.
 
 Start the coordinator, then check its HTTPS endpoint from another terminal.
 
@@ -88,7 +86,36 @@ Start the coordinator, then check its HTTPS endpoint from another terminal.
 curl -fsS https://coord.example.com/health
 ```
 
-The coordinator reads its configuration at startup. To add or revoke a member, update the membership blocks and restart the coordinator. The other clients pick up the changes at their next successful synchronization. If a client configuration is compromised, remove its membership block and enroll the device with new keys and a new token.
+### 2. Create and join a room
+
+On Alice's computer, create the room `game-night`. Replace the coordinator domain with your own and keep the invitation file private.
+
+```sh
+mkdir -p config
+umask 077
+./target/release/ferrumnet room create game-night --coordinator https://coord.example.com --name alice --config config/alice.toml --creation-token-file config/room-creation.key > config/game-night.invite
+```
+
+Use `--creation-token-file` only when bootstrapping with an unenrolled device. If Alice already has an enrolled client configuration, pass `--config config/alice.toml` without the coordinator, name, or creation token. The invitation code is written to standard output. In Windows PowerShell, you can pipe the command to `Set-Content -Encoding ascii config/game-night.invite` to save it.
+
+Share `game-night.invite` and the room name with Bob over a secure channel. On Bob's computer, put the invitation in `config/game-night.invite` and run the join command.
+
+```sh
+./target/release/ferrumnet room join game-night --coordinator https://coord.example.com --name bob --config config/bob.toml --invite-file config/game-night.invite
+```
+
+The coordinator enrolls each device automatically and assigns it a unique address from its configured subnet. The client stores its private keys locally. New room memberships take effect immediately on the server and reach running clients at their next synchronization.
+
+### Manage room membership
+
+```sh
+./target/release/ferrumnet room list --config config/alice.toml
+./target/release/ferrumnet room leave game-night --config config/alice.toml
+```
+
+Each device keeps its address when joining or leaving rooms. Devices can join multiple rooms with the same configuration. A peer appears in a client's network map only when they share at least one room. Room names are case-sensitive and can contain up to 64 bytes. The coordinator supports up to 256 named rooms.
+
+Existing `[[members]]` entries continue to work in the reserved `default` room, and those devices can join named rooms. The original `ferrumnet init --address …` workflow remains available for manual enrollment. Administrators can remove manual members in `server.toml` and restart the coordinator. Keep the room state file when upgrading or restarting the server so that automatic enrollments and their IP addresses persist.
 
 ### 3. Connect and test the network
 
@@ -104,13 +131,13 @@ The Windows x64 MSVC build includes the Wintun driver. Open PowerShell as an adm
 .\target\release\ferrumnet.exe up --config config\alice.toml
 ```
 
-From Alice's computer, check connectivity to Bob.
+From Alice's computer, check connectivity to Bob using the IPv4 address his client printed when it joined the room.
 
 ```sh
-ping 172.30.240.3
+ping <bob-ip-address>
 ```
 
-For a game, connect to `172.30.240.3` on the game's port. For a local service, use the same IP address with the service's port. If the receiving computer blocks inbound connections, allow the relevant port from the FerrumNet subnet in its firewall. Allow ICMP Echo requests if you use `ping` to test connectivity. Press Ctrl+C to stop the client and close the TUN interface.
+For a game, connect to the hosting peer's FerrumNet address on the game's port. For a local service, use the same IP address with the service's port. If the receiving computer blocks inbound connections, allow the relevant port from the FerrumNet subnet in its firewall. Allow ICMP Echo requests if you use `ping` to test connectivity. Press Ctrl+C to stop the client and close the TUN interface.
 
 ## DERP
 
@@ -180,7 +207,7 @@ Client A  ═══════ encrypted UDP ═══════  Client B
 Client A  ═ encrypted ═ DERP ═ encrypted ═ Client B
 ```
 
-1. The client authenticates over HTTPS and receives its assigned address, the active peer list, and the DERP policy. The coordinator issues a one-time discovery ticket. The client sends it from the same UDP socket it uses for peer traffic. The coordinator shares the observed UDP endpoint and the client's advertised local addresses with the other peers.
+1. The client authenticates over HTTPS and receives its assigned address, the active peers in its rooms, and the DERP policy. The coordinator issues a one-time discovery ticket. The client sends it from the same UDP socket it uses for peer traffic. The coordinator shares the observed UDP endpoint and the client's advertised local addresses with the other peers.
 2. Clients test candidate endpoints with authenticated UDP probes. Each response must come from the endpoint being tested and include the random value from the original probe. Clients keep probing while using the relay so they can return to UDP when it works again.
 3. The client reads IP packets from the TUN interface, selects a peer by destination address, and passes the packets to BoringTun for encryption. An available direct path takes priority. If the client has no verified UDP path and the administrator enabled the relay, DERP forwards the encrypted WireGuard packets.
 4. After decryption, the client checks that the source IP matches the sending peer's assigned address and that the destination matches the local address before writing the packet to TUN. Each peer can send traffic only from its assigned IP.
@@ -191,7 +218,8 @@ The coordinator is trusted to authenticate devices, assign addresses, and associ
 | --- | --- |
 | [src/config.rs](src/config.rs) | Read and validate TOML configuration and generate client identities |
 | [src/protocol.rs](src/protocol.rs) | Define message formats and authenticate UDP probes |
-| [src/coordinator.rs](src/coordinator.rs) | Manage membership, observe endpoints, and authorize DERP connections |
+| [src/coordinator.rs](src/coordinator.rs) | Synchronize clients, observe endpoints, and authorize DERP connections |
+| [src/coordinator/rooms.rs](src/coordinator/rooms.rs) | Persist rooms and device records, assign addresses, and filter peers by room |
 | [src/client/control.rs](src/client/control.rs) | Synchronize over HTTPS and check for route conflicts |
 | [src/client/peer.rs](src/client/peer.rs) | Track peer state, select a path, and manage BoringTun |
 | [src/client/relay.rs](src/client/relay.rs) | Manage the DERP session, bounded queues, and reconnections |
@@ -206,6 +234,6 @@ cargo fmt --all -- --check
 cargo test --locked --all-targets
 ```
 
-GitHub Actions builds the project and runs tests on Linux, macOS, and Windows. The build, path selection tests, and DERP policy tests run without TUN privileges.
+GitHub Actions builds the project and runs tests on Linux, macOS, and Windows. The build and tests for room enrollment, path selection, and DERP policy run without TUN privileges.
 
 FerrumNet is distributed under the [MIT license](LICENSE).

@@ -3,6 +3,7 @@
 mod control;
 mod peer;
 mod relay;
+pub(crate) mod rooms;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -29,11 +30,15 @@ use self::{
     relay::{Relay, RelayPacket},
 };
 
-pub async fn run(config: ClientConfig) -> Result<()> {
-    config.validate()?;
+fn init_tls() -> Result<()> {
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
-        .map_err(|_| anyhow::anyhow!("TLS crypto provider was already initialized"))?;
+        .map_err(|_| anyhow::anyhow!("TLS crypto provider was already initialized"))
+}
+
+pub async fn run(config: ClientConfig) -> Result<()> {
+    config.validate()?;
+    init_tls()?;
     let udp = Arc::new(
         UdpSocket::bind(
             config

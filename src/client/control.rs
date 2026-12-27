@@ -32,11 +32,11 @@ pub struct Control {
 
 impl Control {
     pub fn new(config: Arc<ClientConfig>, udp: Arc<UdpSocket>) -> Result<Self> {
-        let http = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(5))
-            .build()?;
-        Ok(Self { http, config, udp })
+        Ok(Self {
+            http: http_client()?,
+            config,
+            udp,
+        })
     }
 
     pub async fn sync(&self, network: Option<Ipv4Net>) -> Result<Update> {
@@ -138,6 +138,13 @@ impl Control {
             }
         }
     }
+}
+
+pub(super) fn http_client() -> Result<Client> {
+    Ok(Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()?)
 }
 
 /// Preserve existing interface subnets and explicit routes before installing the overlay.
