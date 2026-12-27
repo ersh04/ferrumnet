@@ -6,12 +6,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::protocol::{MAX_CANDIDATES, PeerInfo, Probe, ProbeKind, Value32};
 use anyhow::Result;
 use boringtun::{
     noise::Tunn,
     x25519::{PublicKey, StaticSecret},
 };
-use ferrumnet::protocol::{MAX_CANDIDATES, PeerInfo, Probe, ProbeKind, Value32};
 
 const DIRECT_TIMEOUT: Duration = Duration::from_secs(5);
 const FALLBACK_DELAY: Duration = Duration::from_secs(4);

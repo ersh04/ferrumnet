@@ -1,6 +1,6 @@
 //! Command-line enrollment and client entry point.
 
-mod client;
+mod cli_rooms;
 
 use std::{net::Ipv4Addr, path::PathBuf};
 
@@ -36,8 +36,10 @@ enum Command {
     /// Create, join, list, or leave rooms on a coordinator.
     Room {
         #[command(subcommand)]
-        command: client::rooms::Command,
+        command: cli_rooms::Command,
     },
+    /// Join and connect with a server, network name, and password.
+    Connect { server: String, network: String },
     /// Connect to the network and run until interrupted.
     Up {
         #[arg(long, default_value = "client.toml")]
@@ -80,9 +82,21 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::Room { command } => command.run().await,
+        Command::Connect { server, network } => {
+            init_logging();
+            let password = rpassword::prompt_password("Network password: ")?;
+            ferrumnet::client::quick::connect(
+                &server,
+                &network,
+                password,
+                None,
+                ferrumnet::shutdown(),
+            )
+            .await
+        }
         Command::Up { config } => {
             init_logging();
-            client::run(config::read(&config)?).await
+            ferrumnet::client::run(config::read(&config)?).await
         }
     }
 }

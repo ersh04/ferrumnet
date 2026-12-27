@@ -1,17 +1,23 @@
 //! Durable room membership and the coordinator's address allocator.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::Write,
     net::Ipv4Addr,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
+use argon2::{
+    Algorithm, Argon2, Params, Version,
+    password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
+};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 
 use crate::{
     config::{self, Member, ServerConfig, validate_members, validate_name},
@@ -20,10 +26,24 @@ use crate::{
 
 const DEFAULT_ROOM: &str = "default";
 const MAX_ROOMS: usize = 256;
+const PASSWORD_WINDOW: Duration = Duration::from_secs(60);
+const PASSWORD_ATTEMPTS: u8 = 12;
+const ARGON_MEMORY_KIB: u32 = 19 * 1024;
+const ARGON_ITERATIONS: u32 = 2;
+const ARGON_LANES: u32 = 1;
 
 type Failure = (StatusCode, &'static str);
 
 const UNAUTHORIZED: Failure = (StatusCode::UNAUTHORIZED, "invalid device credentials");
+const BAD_PASSWORD: Failure = (StatusCode::UNAUTHORIZED, "invalid network name or password");
+const PASSWORD_RATE_LIMIT: Failure = (
+    StatusCode::TOO_MANY_REQUESTS,
+    "too many password attempts for this network; try again in a minute",
+);
+const ROOM_OWNER_REQUIRED: Failure = (
+    StatusCode::FORBIDDEN,
+    "only the room owner can change its password",
+);
 const INVALID_ROOM: Failure = (StatusCode::BAD_REQUEST, "invalid or reserved room name");
 const SAVE_FAILED: Failure = (
     StatusCode::INTERNAL_SERVER_ERROR,
@@ -36,6 +56,8 @@ struct Room {
     owner: Value32,
     invite: Value32,
     members: BTreeSet<Value32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    password_hash: Option<String>,
 }
 
 #[derive(Clone, Default, Eq, PartialEq, Deserialize, Serialize)]
@@ -103,7 +125,14 @@ fn private_file() -> OpenOptions {
     options
 }
 
+struct AttemptWindow {
+    started: Instant,
+    attempts: u8,
+}
+
 pub(super) struct Directory {
+    pub(super) password_workers: Arc<Semaphore>,
+    password_attempts: Mutex<HashMap<String, AttemptWindow>>,
     catalog: Mutex<Catalog>,
     storage: Option<Storage>,
 }
@@ -133,12 +162,20 @@ impl Directory {
                 valid_room_name(name) && room.invite.0 != [0; 32],
                 "invalid room in state file"
             );
+            if let Some(hash) = &room.password_hash {
+                ensure!(
+                    parse_verifier(hash).is_some(),
+                    "invalid room password verifier in state file"
+                );
+            }
             // A static member may have been removed from server.toml during a restart.
             room.members.retain(|key| known.contains(key));
         }
         Ok(Self {
             catalog: Mutex::new(catalog),
             storage,
+            password_workers: Arc::new(Semaphore::new(2)),
+            password_attempts: Mutex::default(),
         })
     }
 
@@ -189,13 +226,9 @@ impl Directory {
             StatusCode::FORBIDDEN,
             "room enrollment is disabled on this coordinator",
         ))?;
+        let prepared_password = self.prepare_password(config, token, &request)?;
         let mut catalog = self.catalog.lock().expect("room catalog lock poisoned");
-        let known = catalog.find(config, request.key);
-        if let Some(member) = known
-            && (!token.matches(member.token) || request.derp_key != member.derp_key)
-        {
-            return Err(UNAUTHORIZED);
-        }
+        let known = catalog.authenticate(config, token, &request)?;
         if matches!(&request.operation, RoomOperation::List) {
             let address = known.ok_or(UNAUTHORIZED)?.address;
             return Ok(catalog.reply(config, request.key, address, None));
@@ -239,6 +272,7 @@ impl Directory {
                                 owner: request.key,
                                 invite,
                                 members: BTreeSet::new(),
+                                password_hash: None,
                             },
                         );
                         invite
@@ -261,12 +295,29 @@ impl Directory {
                 {
                     return Err((StatusCode::UNAUTHORIZED, "invalid room name or invitation"));
                 }
-                let address = next.enroll(config, token, &request)?;
-                next.rooms
+                (next.join(config, token, &request, room)?, None)
+            }
+            RoomOperation::JoinPassword { room, .. } => {
+                let current = next
+                    .rooms
+                    .get(room)
+                    .and_then(|entry| entry.password_hash.as_deref());
+                if !prepared_password
+                    .as_deref()
+                    .is_some_and(|verified| current == Some(verified))
+                {
+                    return Err(BAD_PASSWORD);
+                }
+                (next.join(config, token, &request, room)?, None)
+            }
+            RoomOperation::SetPassword { room, .. } => {
+                let address = known.ok_or(UNAUTHORIZED)?.address;
+                let entry = next
+                    .rooms
                     .get_mut(room)
-                    .expect("validated room")
-                    .members
-                    .insert(request.key);
+                    .filter(|entry| entry.owner == request.key)
+                    .ok_or(ROOM_OWNER_REQUIRED)?;
+                entry.password_hash = Some(prepared_password.expect("password verifier prepared"));
                 (address, None)
             }
             RoomOperation::Leave { room } => {
@@ -289,6 +340,125 @@ impl Directory {
         }
         Ok(reply)
     }
+    // Do the expensive password work outside the catalog lock.
+    fn prepare_password(
+        &self,
+        config: &ServerConfig,
+        token: Value32,
+        request: &RoomRequest,
+    ) -> Result<Option<String>, Failure> {
+        match &request.operation {
+            RoomOperation::JoinPassword { room, password } => {
+                if !valid_room_name(room) || !valid_password(password) {
+                    return Err(BAD_PASSWORD);
+                }
+                let verifier = {
+                    let catalog = self.catalog.lock().expect("room catalog lock poisoned");
+                    catalog.authenticate(config, token, request)?;
+                    catalog
+                        .rooms
+                        .get(room)
+                        .and_then(|entry| entry.password_hash.clone())
+                        .ok_or(BAD_PASSWORD)?
+                };
+                let epoch = self.reserve_attempt(room)?;
+                let verified = parse_verifier(&verifier).is_some_and(|hash| {
+                    hasher().verify_password(password.as_bytes(), &hash).is_ok()
+                });
+                if !verified {
+                    return Err(BAD_PASSWORD);
+                }
+                let mut limits = self
+                    .password_attempts
+                    .lock()
+                    .expect("password rate lock poisoned");
+                if let Some(window) = limits.get_mut(room)
+                    && window.started == epoch
+                {
+                    window.attempts = window.attempts.saturating_sub(1);
+                }
+                Ok(Some(verifier))
+            }
+            RoomOperation::SetPassword { room, password } => {
+                check_name(room)?;
+                if !valid_password(password) {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "password must contain at least 8 characters and at most 128 bytes",
+                    ));
+                }
+                {
+                    let catalog = self.catalog.lock().expect("room catalog lock poisoned");
+                    catalog
+                        .authenticate(config, token, request)?
+                        .ok_or(UNAUTHORIZED)?;
+                    if !catalog
+                        .rooms
+                        .get(room)
+                        .is_some_and(|entry| entry.owner == request.key)
+                    {
+                        return Err(ROOM_OWNER_REQUIRED);
+                    }
+                }
+                let random = Value32::random().map_err(|error| {
+                    tracing::error!(%error, "could not generate room password salt");
+                    SAVE_FAILED
+                })?;
+                let salt = SaltString::encode_b64(&random.0[..16]).map_err(|_| SAVE_FAILED)?;
+                let encoded = hasher()
+                    .hash_password(password.as_bytes(), &salt)
+                    .map_err(|_| SAVE_FAILED)?;
+                Ok(Some(encoded.to_string()))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn reserve_attempt(&self, room: &str) -> Result<Instant, Failure> {
+        let now = Instant::now();
+        let mut attempts = self
+            .password_attempts
+            .lock()
+            .expect("password rate lock poisoned");
+        let window = attempts.entry(room.into()).or_insert(AttemptWindow {
+            started: now,
+            attempts: 0,
+        });
+        if now.duration_since(window.started) >= PASSWORD_WINDOW {
+            *window = AttemptWindow {
+                started: now,
+                attempts: 0,
+            };
+        }
+        if window.attempts >= PASSWORD_ATTEMPTS {
+            return Err(PASSWORD_RATE_LIMIT);
+        }
+        window.attempts += 1;
+        Ok(window.started)
+    }
+}
+
+fn valid_password(password: &str) -> bool {
+    password.len() <= 128 && password.chars().count() >= 8
+}
+
+fn hasher() -> Argon2<'static> {
+    let params = Params::new(ARGON_MEMORY_KIB, ARGON_ITERATIONS, ARGON_LANES, None)
+        .expect("valid Argon2id parameters");
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+}
+
+/// Only accept the supported verifier and memory settings when loading the state file.
+fn parse_verifier(encoded: &str) -> Option<PasswordHash<'_>> {
+    let hash = PasswordHash::new(encoded).ok()?;
+    (hash.algorithm.as_str() == "argon2id"
+        && hash.version == Some(19)
+        && hash.params.get_decimal("m") == Some(ARGON_MEMORY_KIB)
+        && hash.params.get_decimal("t") == Some(ARGON_ITERATIONS)
+        && hash.params.get_decimal("p") == Some(ARGON_LANES)
+        && hash.salt.is_some()
+        && hash.hash.is_some())
+    .then_some(hash)
 }
 
 impl Catalog {
@@ -298,6 +468,37 @@ impl Catalog {
 
     fn find<'a>(&'a self, config: &'a ServerConfig, key: Value32) -> Option<&'a Member> {
         self.all_members(config).find(|member| member.key == key)
+    }
+
+    fn authenticate<'a>(
+        &'a self,
+        config: &'a ServerConfig,
+        token: Value32,
+        request: &RoomRequest,
+    ) -> Result<Option<&'a Member>, Failure> {
+        let member = self.find(config, request.key);
+        if member.is_some_and(|member| {
+            !token.matches(member.token) || request.derp_key != member.derp_key
+        }) {
+            return Err(UNAUTHORIZED);
+        }
+        Ok(member)
+    }
+
+    fn join(
+        &mut self,
+        config: &ServerConfig,
+        token: Value32,
+        request: &RoomRequest,
+        room: &str,
+    ) -> Result<Ipv4Addr, Failure> {
+        let address = self.enroll(config, token, request)?;
+        self.rooms
+            .get_mut(room)
+            .expect("validated room")
+            .members
+            .insert(request.key);
+        Ok(address)
     }
 
     fn static_member(&self, config: &ServerConfig, key: Value32) -> bool {

@@ -24,9 +24,31 @@ Each script builds the selected component in release mode using `Cargo.lock`. Th
 
 A build for the current platform places `ferrumnet` and `ferrumnet-server` in `target/release`. On Windows, the binaries have the `.exe` extension. The coordinator runs as a regular user. The client needs permission to create a TUN interface.
 
+## Desktop client
+
+The FerrumNet desktop client runs on Windows, macOS, and Linux.
+
+**Linux and macOS**
+
+```sh
+./scripts/build-ui.sh
+sudo ./target/release/ferrumnet-ui
+```
+
+**Windows (PowerShell as Administrator)**
+
+```powershell
+.\scripts\build-ui.ps1
+.\target\release\ferrumnet-ui.exe
+```
+
+Enter the **server address**, **network name**, and **network password**, then select **Connect**. A hostname such as `coord.example.com` uses HTTPS automatically. The client creates a device identity, joins the network, receives an IPv4 address, and starts the tunnel. It reuses that identity when connecting to the same server and network again. The password is never written to the profile.
+
+The peer list displays reachable addresses and the direct UDP or DERP path. **Disconnect** releases the tunnel and its routes. Launch with `--config <path>` to open the advanced workspace for existing TOML profiles, room management, and invitation codes.
+
 ## Quick start
 
-This example runs the coordinator on Linux at `https://coord.example.com`. Replace that domain with your own. Set up the coordinator, then create a separate configuration on each client computer.
+This example runs the coordinator on Linux at `https://coord.example.com`. Replace that domain with your own. The person setting up the network creates the room and sets its password once. Everyone else can use the desktop app or the `connect` command.
 
 ### 1. Set up the coordinator
 
@@ -86,25 +108,32 @@ Start the coordinator, then check its HTTPS endpoint from another terminal.
 curl -fsS https://coord.example.com/health
 ```
 
-### 2. Create and join a room
+### 2. Create a network and set its password
 
-On Alice's computer, create the room `game-night`. Replace the coordinator domain with your own and keep the invitation file private.
+On Alice's computer, create the room `game-night`. Keep the resulting owner profile and invitation file private.
 
 ```sh
 mkdir -p config
 umask 077
 ./target/release/ferrumnet room create game-night --coordinator https://coord.example.com --name alice --config config/alice.toml --creation-token-file config/room-creation.key > config/game-night.invite
+./target/release/ferrumnet room password game-night --config config/alice.toml
 ```
 
-Use `--creation-token-file` only when bootstrapping with an unenrolled device. If Alice already has an enrolled client configuration, pass `--config config/alice.toml` without the coordinator, name, or creation token. The invitation code is written to standard output. In Windows PowerShell, you can pipe the command to `Set-Content -Encoding ascii config/game-night.invite` to save it.
+The password command prompts for the secret twice with input hidden. Use at least 8 characters and at most 128 bytes. An existing room only needs the second command, run with its owner's profile. The coordinator stores a salted Argon2id verifier in the room state file. Changing the password controls future password joins. Existing device enrollments and invitations remain valid.
 
-Share `game-night.invite` and the room name with Bob over a secure channel. On Bob's computer, put the invitation in `config/game-night.invite` and run the join command.
+Use `--creation-token-file` when bootstrapping with an unenrolled device. If Alice already has an enrolled client configuration, pass `--config config/alice.toml` without the coordinator, name, or creation token. The invitation code is written to standard output. In Windows PowerShell, you can pipe the create command to `Set-Content -Encoding ascii config/game-night.invite` to save it.
+
+Share only the server address, the room name, and the password with the people who will join. The coordinator enrolls each device automatically and assigns it a unique address from its configured subnet. The desktop app and CLI keep their automatic identities in the `ferrumnet/profiles` subdirectory of the user configuration directory.
+
+#### Invitation-based enrollment
+
+To invite someone using a code, send the invitation file and room name over a secure channel. On Bob's computer, save it as `config/game-night.invite` and run the join command.
 
 ```sh
 ./target/release/ferrumnet room join game-night --coordinator https://coord.example.com --name bob --config config/bob.toml --invite-file config/game-night.invite
 ```
 
-The coordinator enrolls each device automatically and assigns it a unique address from its configured subnet. The client stores its private keys locally. New room memberships take effect immediately on the server and reach running clients at their next synchronization.
+New room memberships take effect immediately on the server and reach running clients at their next synchronization.
 
 ### Manage room membership
 
@@ -119,19 +148,23 @@ Existing `[[members]]` entries continue to work in the reserved `default` room, 
 
 ### 3. Connect and test the network
 
-On Linux, the client requires `/dev/net/tun`. On macOS, it creates a system `utun` interface. Start the client on each computer using that device's configuration file.
+Use the desktop app or run the CLI with the server and network name. The CLI asks for the password without echoing it and starts the tunnel as soon as the coordinator accepts the device.
 
 ```sh
-sudo ./target/release/ferrumnet up --config config/alice.toml
+sudo ./target/release/ferrumnet connect coord.example.com game-night
 ```
 
-The Windows x64 MSVC build includes the Wintun driver. Open PowerShell as an administrator to start the client.
+On Linux, the client requires `/dev/net/tun`. On macOS, it creates a system `utun` interface.
+
+On Windows, the x64 MSVC build includes the Wintun driver. Open PowerShell as an administrator.
 
 ```powershell
-.\target\release\ferrumnet.exe up --config config\alice.toml
+.\target\release\ferrumnet.exe connect coord.example.com game-night
 ```
 
-From Alice's computer, check connectivity to Bob using the IPv4 address his client printed when it joined the room.
+To use an existing profile, for example the room owner's profile, run `sudo ./target/release/ferrumnet up --config config/alice.toml`. On Windows, run `.\target\release\ferrumnet.exe up --config config\alice.toml` from the elevated PowerShell window.
+
+From Alice's computer, check connectivity to Bob using the IPv4 address shown for Bob in the peer list or the client logs.
 
 ```sh
 ping <bob-ip-address>
@@ -183,9 +216,13 @@ To disable DERP for the network, remove or comment out `derp_url` and restart th
 
 ## Using FerrumNet with other VPNs
 
-FerrumNet installs a route for its own subnet and preserves the system's default route and DNS settings. Before creating the interface, the client checks for overlap with active interfaces and existing routes. If another VPN uses the same subnet, the administrator must choose an available one. Default routes, including a split default made up of two `/1` routes, can coexist with the FerrumNet subnet route.
+On Windows, FerrumNet creates a dedicated Wintun adapter and installs host routes only for visible peers. It removes its routes when peers leave or the client disconnects. The system default route, DNS configuration, and routes belonging to other interfaces stay in place.
 
-If another VPN or a firewall blocks direct UDP but allows outbound HTTPS, traffic can use DERP. The peer becomes unreachable if the policy blocks both paths. Route checks run at client startup. Restart the client after another VPN changes the routes to check for overlap again.
+If the coordinator's subnet is already routed by another Windows interface, FerrumNet chooses an available local range. The coordinator and other peers retain their assigned IP addresses. Connect to peers using the **Address** column in the desktop app or the addresses printed by the CLI on that Windows device. When Windows acquires a conflicting route during a session, FerrumNet checks the routing table again and can move to another local range. Reconnect any applications that were using the previous addresses.
+
+On Linux and macOS, FerrumNet uses its assigned subnet and checks it against existing network routes before opening TUN. Choose a free coordinator subnet if the routes overlap.
+
+The HTTPS coordinator uses the operating system's proxy settings where supported. Direct peer traffic uses UDP, and DERP requires a reachable relay. If another VPN manages firewall rules or blocks access to these endpoints, follow that VPN's network policy. A `contact coordinator` error during startup occurs before the TUN interface is created.
 
 To use a fixed local UDP port, set `udp_bind` in the client TOML file. Use `advertise` to publish a manually forwarded IPv4 address and port.
 
@@ -223,7 +260,11 @@ The coordinator is trusted to authenticate devices, assign addresses, and associ
 | [src/client/control.rs](src/client/control.rs) | Synchronize over HTTPS and check for route conflicts |
 | [src/client/peer.rs](src/client/peer.rs) | Track peer state, select a path, and manage BoringTun |
 | [src/client/relay.rs](src/client/relay.rs) | Manage the DERP session, bounded queues, and reconnections |
-| [src/client/mod.rs](src/client/mod.rs) | Move packets between TUN, direct UDP, and DERP |
+| [src/client/quick.rs](src/client/quick.rs) | Enroll and connect with a saved per-network identity |
+| [src/client/mod.rs](src/client/mod.rs) | Run a client session and move packets between TUN, direct UDP, and DERP |
+| [src/client/routing.rs](src/client/routing.rs) | Set up the tunnel interface and translate local Windows addresses |
+| [src/client/routing/windows.rs](src/client/routing/windows.rs) | Manage host routes owned by the Windows tunnel |
+| [src/bin/ferrumnet-ui.rs](src/bin/ferrumnet-ui.rs) | Display profiles, connection state, rooms, and peers |
 
 This release supports IPv4 unicast. For games that rely on broadcast or multicast discovery, enter the server's IP address manually. Log entries marked `Some(Direct(...))` or `Some(Derp)` show the path selected for a peer. `None` means the client is still looking for a working path. For detailed logs, start the client with `RUST_LOG=ferrumnet=debug,info`.
 
@@ -231,7 +272,7 @@ This release supports IPv4 unicast. For games that rely on broadcast or multicas
 
 ```sh
 cargo fmt --all -- --check
-cargo test --locked --all-targets
+cargo test --locked --all-targets --features ui
 ```
 
 GitHub Actions builds the project and runs tests on Linux, macOS, and Windows. The build and tests for room enrollment, path selection, and DERP policy run without TUN privileges.

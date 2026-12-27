@@ -2,8 +2,8 @@
 
 use std::{future, time::Duration};
 
+use crate::protocol::{MAX_CIPHERTEXT, Value32};
 use anyhow::{Context, Result};
-use ferrumnet::protocol::{MAX_CIPHERTEXT, Value32};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::{
     net::TcpStream,

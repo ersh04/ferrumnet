@@ -2,43 +2,82 @@
 
 mod control;
 mod peer;
+pub mod quick;
 mod relay;
-pub(crate) mod rooms;
+pub mod rooms;
+mod routing;
 
 use std::{
     collections::{HashMap, HashSet},
+    future::Future,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail, ensure};
-use boringtun::noise::TunnResult;
-use ferrumnet::{
+use crate::{
     config::{ClientConfig, valid_endpoint, validate_url},
     protocol::{
         Datagram, LEASE, MAX_DATAGRAM, MTU, NetworkMap, Probe, Value32, direct_packet,
         parse_datagram,
     },
 };
-use tokio::{net::UdpSocket, sync::mpsc, time};
-use tun_rs::{AsyncDevice, DeviceBuilder};
-
-use self::{
-    control::{Control, Update, check_overlap},
-    peer::{Peer, Route, addresses},
-    relay::{Relay, RelayPacket},
+use anyhow::{Context, Result, bail, ensure};
+use boringtun::noise::TunnResult;
+use tokio::{
+    net::UdpSocket,
+    sync::{mpsc, watch},
+    time,
 };
 
-fn init_tls() -> Result<()> {
-    rustls::crypto::aws_lc_rs::default_provider()
-        .install_default()
-        .map_err(|_| anyhow::anyhow!("TLS crypto provider was already initialized"))
+use self::{
+    control::{Control, Update},
+    peer::{Peer, Route, addresses},
+    relay::{Relay, RelayPacket},
+    routing::{Tunnel, rewrite},
+};
+
+fn init_tls() {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PeerPath {
+    Searching,
+    Direct,
+    Relay,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct PeerStatus {
+    pub name: String,
+    pub address: Ipv4Addr,
+    pub path: PeerPath,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct SessionStatus {
+    pub address: Ipv4Addr,
+    pub assigned_address: Ipv4Addr,
+    pub synchronized: bool,
+    pub peers: Vec<PeerStatus>,
 }
 
 pub async fn run(config: ClientConfig) -> Result<()> {
+    run_session(config, None, crate::shutdown()).await
+}
+
+/// Drive one tunnel until its caller requests shutdown or the session fails.
+pub async fn run_session(
+    config: ClientConfig,
+    status: Option<watch::Sender<Option<SessionStatus>>>,
+    stop: impl Future<Output = Result<()>>,
+) -> Result<()> {
     config.validate()?;
-    init_tls()?;
+    init_tls();
+    let mut stop = std::pin::pin!(stop);
     let udp = Arc::new(
         UdpSocket::bind(
             config
@@ -50,27 +89,31 @@ pub async fn run(config: ClientConfig) -> Result<()> {
     );
     let config = Arc::new(config);
     let control = Control::new(config.clone(), udp.clone())?;
-    let initial = match control.sync(None).await? {
-        Update::Map(map) => map,
-        Update::Revoked => bail!("client is not enrolled or its token was rejected"),
+    let initial = tokio::select! {
+        result = &mut stop => return result,
+        update = control.sync(None, None) => match update.context("initial synchronization failed before opening TUN")? {
+            Update::Map(map) => map,
+            Update::Revoked => bail!("client is not enrolled or its token was rejected"),
+        },
     };
 
     let network = initial.network;
     let local_address = initial.address;
-    check_overlap(network)?;
-    // The connected route contains only the overlay subnet. No default route or DNS is set.
-    let tun = DeviceBuilder::new()
-        .ipv4(local_address, network.prefix_len(), None)
-        .mtu(MTU as u16)
-        .build_async()
-        .context("create TUN interface; run with network administration privileges")?;
-    tracing::info!(address = %local_address, %network, udp = %udp.local_addr()?, "FerrumNet tunnel ready");
+    let mut protected =
+        control::protected_addresses(&config.coordinator, initial.derp_url.as_ref()).await;
+    let mut known_relay = initial.derp_url.clone();
+    let tun = Tunnel::open(&initial, &protected)?;
+    let address = tun.map.to_local(local_address);
+    tracing::info!(%address, assigned_address = %local_address, %network, udp = %udp.local_addr()?, "FerrumNet tunnel ready");
 
     let (updates_tx, mut updates) = mpsc::channel(1);
-    let sync_task = tokio::spawn(control.run(network, updates_tx));
+    let (presentation, local_routes) = watch::channel(tun.map.local);
+    let sync_task = tokio::spawn(control.run(network, local_routes, updates_tx));
     let mut plane = DataPlane::new(network, local_address, tun, udp, &config);
     let session = async {
-        plane.apply_map(initial)?;
+        plane.apply_map(initial, &protected)?;
+        presentation.send_replace(plane.io.tun.map.local);
+        plane.publish(status.as_ref(), true);
         let mut probe_timer = time::interval(Duration::from_secs(1));
         probe_timer.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
         let mut wg_timer = time::interval(Duration::from_millis(250));
@@ -78,19 +121,24 @@ pub async fn run(config: ClientConfig) -> Result<()> {
         let mut udp_frame = [0; MAX_DATAGRAM + 1];
         let mut tun_frame = [0; MTU + 1];
         let mut last_sync = Instant::now();
-        let mut shutdown = std::pin::pin!(ferrumnet::shutdown());
 
         loop {
             tokio::select! {
-                result = &mut shutdown => return result,
+                result = &mut stop => return result,
                 update = updates.recv() => {
                     match update.context("coordinator sync task stopped")? {
                         Update::Map(map) => {
                             if map.address != local_address || map.network != network {
                                 bail!("network assignment changed; restart the client");
                             }
-                            plane.apply_map(map)?;
+                            if known_relay != map.derp_url {
+                                protected = control::protected_addresses(&config.coordinator, map.derp_url.as_ref()).await;
+                                known_relay = map.derp_url.clone();
+                            }
+                            plane.apply_map(map, &protected)?;
+                            presentation.send_replace(plane.io.tun.map.local);
                             last_sync = Instant::now();
+                            plane.publish(status.as_ref(), true);
                         }
                         Update::Revoked => bail!("coordinator revoked this client"),
                     }
@@ -99,11 +147,21 @@ pub async fn run(config: ClientConfig) -> Result<()> {
                     if last_sync.elapsed() >= LEASE {
                         // Fail closed on stale membership and relay policy. Polling can recover.
                         plane.clear();
+                        plane.publish(status.as_ref(), false);
+                    }
+                    #[cfg(windows)]
+                    if plane.rescan_routes(&protected)? {
+                        presentation.send_replace(plane.io.tun.map.local);
+                        plane.publish(status.as_ref(), last_sync.elapsed() < LEASE);
                     }
                     plane.probe()?;
                 }
-                _ = wg_timer.tick() => plane.tick().await?,
-                result = plane.io.tun.recv(&mut tun_frame) => plane.local_packet(&tun_frame[..result?]).await?,
+                _ = wg_timer.tick() => {
+                    if plane.tick().await? {
+                        plane.publish(status.as_ref(), last_sync.elapsed() < LEASE);
+                    }
+                }
+                result = plane.io.tun.device.recv(&mut tun_frame) => plane.local_packet(&mut tun_frame[..result?]).await?,
                 result = plane.io.udp.recv_from(&mut udp_frame) => {
                     match result {
                         Ok((size, SocketAddr::V4(from))) => plane.direct_packet(from, &udp_frame[..size]).await?,
@@ -140,7 +198,7 @@ struct PacketIo {
     network: ipnet::Ipv4Net,
     local_address: Ipv4Addr,
     local_key: Value32,
-    tun: AsyncDevice,
+    tun: Tunnel,
     udp: Arc<UdpSocket>,
     relay: Option<Relay>,
 }
@@ -149,7 +207,7 @@ impl DataPlane {
     fn new(
         network: ipnet::Ipv4Net,
         local_address: Ipv4Addr,
-        tun: AsyncDevice,
+        tun: Tunnel,
         udp: Arc<UdpSocket>,
         config: &ClientConfig,
     ) -> Self {
@@ -171,7 +229,10 @@ impl DataPlane {
         }
     }
 
-    fn apply_map(&mut self, map: NetworkMap) -> Result<()> {
+    fn apply_map(&mut self, map: NetworkMap, protected: &[Ipv4Addr]) -> Result<()> {
+        self.io
+            .tun
+            .update(map.address, map.peers.iter(), protected)?;
         if let Some(url) = &map.derp_url {
             validate_url(url, true)?;
         }
@@ -198,7 +259,7 @@ impl DataPlane {
             if let Some(peer) = self.peers.get_mut(&info.key) {
                 peer.update(info);
             } else {
-                tracing::info!(peer = %info.name, address = %info.address, "peer joined");
+                tracing::info!(peer = %info.name, address = %self.io.tun.map.to_local(info.address), assigned_address = %info.address, "peer joined");
                 self.peers
                     .insert(info.key, Peer::new(info, self.private, self.next_index));
                 // BoringTun reserves the low eight bits for rotating session indexes.
@@ -212,10 +273,52 @@ impl DataPlane {
         if self.io.relay.is_some() || !self.peers.is_empty() {
             tracing::warn!("membership lease expired; suspending peer traffic");
         }
+        self.io.tun.clear_routes();
         self.peers.clear();
         self.by_ip.clear();
         self.by_derp_key.clear();
         self.io.relay = None;
+    }
+
+    fn publish(&self, status: Option<&watch::Sender<Option<SessionStatus>>>, synchronized: bool) {
+        let Some(status) = status else { return };
+        let mut peers: Vec<_> = self
+            .peers
+            .values()
+            .map(|peer| PeerStatus {
+                name: peer.info.name.clone(),
+                address: self.io.tun.map.to_local(peer.info.address),
+                path: match peer.last_route {
+                    Some(Route::Direct(_)) => PeerPath::Direct,
+                    Some(Route::Derp) => PeerPath::Relay,
+                    None => PeerPath::Searching,
+                },
+            })
+            .collect();
+        peers.sort_by_key(|peer| peer.address);
+        status.send_if_modified(|previous| {
+            let next = SessionStatus {
+                address: self.io.tun.map.to_local(self.io.local_address),
+                assigned_address: self.io.local_address,
+                synchronized,
+                peers,
+            };
+            if previous.as_ref() == Some(&next) {
+                false
+            } else {
+                *previous = Some(next);
+                true
+            }
+        });
+    }
+
+    #[cfg(windows)]
+    fn rescan_routes(&mut self, protected: &[Ipv4Addr]) -> Result<bool> {
+        self.io.tun.update(
+            self.io.local_address,
+            self.peers.values().map(|peer| &peer.info),
+            protected,
+        )
     }
 
     fn probe(&mut self) -> Result<()> {
@@ -229,17 +332,22 @@ impl DataPlane {
         Ok(())
     }
 
-    async fn local_packet(&mut self, packet: &[u8]) -> Result<()> {
+    async fn local_packet(&mut self, packet: &mut [u8]) -> Result<()> {
         let Some((source, destination)) = addresses(packet) else {
             return Ok(());
         };
-        if source != self.io.local_address || packet.len() > MTU {
+        let map = self.io.tun.map;
+        if map.to_wire(source) != Some(self.io.local_address) || packet.len() > MTU {
             return Ok(());
         }
+        let Some(destination) = map.to_wire(destination) else {
+            return Ok(());
+        };
         let Some(key) = self.by_ip.get(&destination) else {
             return Ok(());
         };
         let peer = self.peers.get_mut(key).expect("peer address index");
+        rewrite(packet, self.io.local_address, destination);
         let now = Instant::now();
         if let Some(route) = peer.path.route(now, self.io.relay_ready()) {
             self.io.encapsulate(peer, route, packet).await?;
@@ -250,7 +358,10 @@ impl DataPlane {
     }
 
     async fn direct_packet(&mut self, from: SocketAddrV4, frame: &[u8]) -> Result<()> {
-        if !valid_endpoint(&from) || self.io.network.contains(from.ip()) {
+        if !valid_endpoint(&from)
+            || self.io.network.contains(from.ip())
+            || self.io.tun.map.local.contains(from.ip())
+        {
             return Ok(());
         }
         let now = Instant::now();
@@ -289,15 +400,17 @@ impl DataPlane {
         Ok(())
     }
 
-    async fn tick(&mut self) -> Result<()> {
+    async fn tick(&mut self) -> Result<bool> {
         let now = Instant::now();
         let relay_ready = self.io.relay_ready();
         let mut buffer = [0; MAX_DATAGRAM];
+        let mut changed = false;
         for peer in self.peers.values_mut() {
             let route = peer.path.route(now, relay_ready);
             if peer.last_route != route {
-                tracing::info!(peer = %peer.info.name, address = %peer.info.address, ?route, "peer path changed");
+                tracing::info!(peer = %peer.info.name, address = %self.io.tun.map.to_local(peer.info.address), ?route, "peer path changed");
                 peer.last_route = route;
+                changed = true;
             }
             if let Some(route) = route {
                 let result = peer.tunnel.update_timers(&mut buffer);
@@ -307,7 +420,7 @@ impl DataPlane {
                 }
             }
         }
-        Ok(())
+        Ok(changed)
     }
 }
 
@@ -317,6 +430,9 @@ impl PacketIo {
     }
 
     fn send_udp(&self, endpoint: SocketAddrV4, frame: &[u8]) {
+        if self.tun.map.local.contains(endpoint.ip()) {
+            return;
+        }
         // UDP is best-effort. A full socket buffer must not block other peers.
         if let Err(error) = self.udp.try_send_to(frame, endpoint.into())
             && error.kind() != std::io::ErrorKind::WouldBlock
@@ -352,7 +468,7 @@ impl PacketIo {
 
     async fn deliver(
         &self,
-        peer: &ferrumnet::protocol::PeerInfo,
+        peer: &crate::protocol::PeerInfo,
         route: Route,
         result: TunnResult<'_>,
     ) -> Result<bool> {
@@ -373,8 +489,15 @@ impl PacketIo {
             TunnResult::WriteToTunnelV4(packet, _) => {
                 // A valid WireGuard peer may only inject its own assigned source address.
                 if addresses(packet) == Some((peer.address, self.local_address)) {
+                    let map = self.tun.map;
+                    rewrite(
+                        packet,
+                        map.to_local(peer.address),
+                        map.to_local(self.local_address),
+                    );
                     let written = self
                         .tun
+                        .device
                         .send(packet)
                         .await
                         .context("write IP packet to TUN")?;

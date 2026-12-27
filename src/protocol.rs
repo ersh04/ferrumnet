@@ -95,6 +95,14 @@ pub enum RoomOperation {
         room: String,
         invite: Value32,
     },
+    JoinPassword {
+        room: String,
+        password: String,
+    },
+    SetPassword {
+        room: String,
+        password: String,
+    },
     Leave {
         room: String,
     },

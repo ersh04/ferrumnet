@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashSet,
-    fs::{self, OpenOptions},
+    fs,
     io::Write,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     path::{Path, PathBuf},
@@ -162,21 +162,24 @@ impl ClientConfig {
         public_key(self.derp_private_key)
     }
 
-    /// Use create_new so an enrollment command cannot overwrite an existing identity.
+    /// Publish a complete private profile without overwriting an existing identity.
     pub fn save_new(&self, path: &Path) -> Result<()> {
+        let directory = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         let serialized = toml::to_string_pretty(self)?;
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options
-            .open(path)
+        let mut staged = tempfile::NamedTempFile::new_in(directory)
+            .with_context(|| format!("stage {}", path.display()))?;
+        staged
+            .write_all(serialized.as_bytes())
+            .and_then(|_| staged.as_file().sync_all())
+            .with_context(|| format!("write {}", path.display()))?;
+        staged
+            .persist_noclobber(path)
+            .map_err(|error| error.error)
             .with_context(|| format!("create {}", path.display()))?;
-        file.write_all(serialized.as_bytes())
-            .with_context(|| format!("write {}", path.display()))
+        Ok(())
     }
 }
 
