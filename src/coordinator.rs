@@ -204,7 +204,11 @@ async fn room_operation(
         Some(token)
             if matches!(
                 &request.operation,
-                RoomOperation::JoinPassword { .. } | RoomOperation::SetPassword { .. }
+                RoomOperation::Create {
+                    password: Some(_),
+                    ..
+                } | RoomOperation::JoinPassword { .. }
+                    | RoomOperation::SetPassword { .. }
             ) =>
         {
             match state.directory.password_workers.clone().try_acquire_owned() {
@@ -444,6 +448,81 @@ token = "{}"
     }
 
     #[tokio::test]
+    async fn protected_room_creation_enrolls_the_owner_and_applies_server_policy() -> Result<()> {
+        use crate::protocol::RoomOperation::{Create, JoinPassword};
+
+        let temp = tempfile::tempdir()?;
+        let bootstrap = Value32([8; 32]);
+        let config = |public| {
+            let mut config = test_config(false);
+            config.rooms_file = Some(temp.path().join("rooms.toml"));
+            config.room_creation_token = Some(bootstrap);
+            config.allow_public_room_creation = public;
+            config
+        };
+        let app = test_server(config(false));
+        const OWNER: u8 = 20;
+        const GUEST: u8 = 21;
+        const NEWCOMER: u8 = 22;
+        const PASSWORD: &str = "test creation password";
+        const OTHER: &str = "test replacement password";
+        let create = |room: &str, password: Option<&str>, creation_token| Create {
+            room: room.into(),
+            password: password.map(str::to_owned),
+            creation_token,
+        };
+
+        assert_eq!(
+            room_request(&app, OWNER, create("lan", Some(PASSWORD), None))
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            room_request(&app, OWNER, create("lan", Some("short"), Some(bootstrap)))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let sync = sync_request(app.clone(), Value32([OWNER; 32]), Value32([OWNER + 64; 32])).await;
+        assert_eq!(sync.status(), StatusCode::UNAUTHORIZED);
+
+        let owner = room_reply(&app, OWNER, create("lan", Some(PASSWORD), Some(bootstrap))).await;
+        assert_eq!(owner.rooms, ["lan"]);
+        assert!(owner.invite.is_some());
+        assert_eq!(peer_addresses(&app, OWNER).await.0, owner.address);
+        assert_eq!(
+            room_request(&app, OWNER, create("lan", Some(OTHER), None))
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+        drop(app);
+
+        let app = test_server(config(true));
+        let guest = room_reply(
+            &app,
+            GUEST,
+            JoinPassword {
+                room: "lan".into(),
+                password: PASSWORD.into(),
+            },
+        )
+        .await;
+        assert_eq!(guest.rooms, ["lan"]);
+        assert_ne!(guest.address, owner.address);
+        assert_eq!(
+            room_request(&app, NEWCOMER, create("public", None, None))
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let created = room_reply(&app, NEWCOMER, create("public", Some(PASSWORD), None)).await;
+        assert_eq!(created.rooms, ["public"]);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn rooms_enroll_devices_isolate_peers_and_survive_restart() -> Result<()> {
         use crate::protocol::RoomOperation::{
             Create, Join, JoinPassword, Leave, List, SetPassword,
@@ -473,6 +552,7 @@ token = "{}"
         let create = |room: &str, creation_token| Create {
             room: room.into(),
             creation_token,
+            password: None,
         };
         let join = |room: &str, invite| Join {
             room: room.into(),

@@ -27,6 +27,8 @@ pub struct ServerConfig {
     pub rooms_file: Option<PathBuf>,
     pub room_creation_token: Option<Value32>,
     #[serde(default)]
+    pub allow_public_room_creation: bool,
+    #[serde(default)]
     pub members: Vec<Member>,
 }
 
@@ -65,6 +67,10 @@ impl ServerConfig {
             );
             ensure!(token.0 != [0; 32], "room_creation_token must be nonzero");
         }
+        ensure!(
+            !self.allow_public_room_creation || self.rooms_file.is_some(),
+            "allow_public_room_creation requires rooms_file"
+        );
         validate_members(self.network, &self.members)
     }
 }

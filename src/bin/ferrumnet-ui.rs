@@ -170,20 +170,51 @@ impl Desktop {
         }
     }
 
-    fn quick_connect(&mut self) {
+    fn quick_connect(&mut self) -> Result<()> {
         let server = self.coordinator.clone();
         let network = self.network.clone();
+        let creating = self.room_action == RoomAction::Create;
+        let token = if creating {
+            self.creation_token()?
+        } else {
+            None
+        };
         let password = std::mem::take(&mut self.network_password);
+        self.bootstrap.clear();
         self.start_connection(|status, cancelled| async move {
-            client::quick::connect(
-                &server,
-                &network,
-                password,
-                Some(status),
-                cancellation(cancelled),
-            )
-            .await
+            if creating {
+                client::quick::create(
+                    &server,
+                    &network,
+                    password,
+                    token,
+                    Some(status),
+                    cancellation(cancelled),
+                )
+                .await
+            } else {
+                client::quick::connect(
+                    &server,
+                    &network,
+                    password,
+                    Some(status),
+                    cancellation(cancelled),
+                )
+                .await
+            }
         });
+        Ok(())
+    }
+
+    fn creation_token(&self) -> Result<Option<Value32>> {
+        let token = self.bootstrap.trim();
+        if token.is_empty() {
+            Ok(None)
+        } else {
+            Value32::decode(token)
+                .context("invalid server room creation token")
+                .map(Some)
+        }
     }
 
     fn disconnect(&mut self) {
@@ -237,15 +268,13 @@ impl Desktop {
                 RoomOperation::Join { room, invite }
             }
             RoomAction::Create => {
-                let code = self.bootstrap.trim();
-                let creation_token = if code.is_empty() {
-                    None
-                } else {
-                    Some(Value32::decode(code).context("invalid room creation token")?)
-                };
+                let creation_token = self.creation_token()?;
+                let password = (!self.network_password.is_empty())
+                    .then(|| std::mem::take(&mut self.network_password));
                 RoomOperation::Create {
                     room,
                     creation_token,
+                    password,
                 }
             }
         };
@@ -370,11 +399,48 @@ impl Desktop {
                     card().show(ui, |ui| {
                         let busy = self.connection.is_some();
                         let fields = ui.add_enabled_ui(!busy, |ui| {
+                            let previous = self.room_action;
+                            ui.horizontal(|ui| {
+                                ui.selectable_value(
+                                    &mut self.room_action,
+                                    RoomAction::Join,
+                                    "Join a network",
+                                );
+                                ui.selectable_value(
+                                    &mut self.room_action,
+                                    RoomAction::Create,
+                                    "Create a network",
+                                );
+                            });
+                            if previous != self.room_action {
+                                self.network_password.clear();
+                                self.bootstrap.clear();
+                                self.feedback = None;
+                            }
+                            ui.add_space(9.0);
                             field(ui, "Server address", &mut self.coordinator, false);
                             ui.add_space(6.0);
                             field(ui, "Network name", &mut self.network, false);
                             ui.add_space(6.0);
-                            field(ui, "Network password", &mut self.network_password, true)
+                            let password =
+                                field(ui, "Network password", &mut self.network_password, true);
+                            if self.room_action == RoomAction::Create {
+                                ui.label(RichText::new("Use at least 8 characters.").color(MUTED));
+                                ui.collapsing("Server creation token", |ui| {
+                                    ui.label(
+                                        RichText::new(
+                                            "Enter the token if your server requires one.",
+                                        )
+                                        .color(MUTED),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.bootstrap)
+                                            .password(true)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                });
+                            }
+                            password
                         });
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
@@ -396,16 +462,21 @@ impl Desktop {
                                     && !self.network_password.is_empty();
                                 let enter = fields.inner.lost_focus()
                                     && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                                if ui
+                                let label = if self.room_action == RoomAction::Create {
+                                    "Create and connect"
+                                } else {
+                                    "Connect"
+                                };
+                                let submitted = ui
                                     .add_enabled(
                                         ready,
-                                        egui::Button::new("Connect")
+                                        egui::Button::new(label)
                                             .fill(Color32::from_rgb(37, 91, 79)),
                                     )
                                     .clicked()
-                                    || (ready && enter)
-                                {
-                                    self.quick_connect();
+                                    || (ready && enter);
+                                if submitted && let Err(error) = self.quick_connect() {
+                                    self.error(error);
                                 }
                             }
                             self.connection_status(ui, status);
@@ -514,6 +585,12 @@ impl Desktop {
                 RoomAction::Create => {
                     field(
                         ui,
+                        "Network password (optional)",
+                        &mut self.network_password,
+                        true,
+                    );
+                    field(
+                        ui,
                         "Creation token for an unenrolled device",
                         &mut self.bootstrap,
                         true,
@@ -554,6 +631,9 @@ impl eframe::App for Desktop {
             .connection
             .as_ref()
             .and_then(|connection| connection.status.borrow().clone());
+        if !self.advanced && status.is_some() {
+            self.room_action = RoomAction::Join;
+        }
         if self.advanced {
             egui::SidePanel::left("profile")
                 .resizable(false)

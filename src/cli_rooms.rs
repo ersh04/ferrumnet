@@ -17,6 +17,9 @@ pub(crate) enum Command {
         /// Bootstrap creation with an administrator-provided token file.
         #[arg(long)]
         creation_token_file: Option<PathBuf>,
+        /// Prompt for a password and enable password-based enrollment.
+        #[arg(long)]
+        password: bool,
     },
     /// Join a private room using a file containing its invitation code.
     Join {
@@ -64,7 +67,9 @@ impl Command {
                 room,
                 identity,
                 creation_token_file,
+                password,
             } => {
+                let password = password.then(new_password).transpose()?;
                 let creation_token = creation_token_file
                     .as_deref()
                     .map(rooms::read_code)
@@ -74,6 +79,7 @@ impl Command {
                     RoomOperation::Create {
                         room,
                         creation_token,
+                        password,
                     },
                 )
             }
@@ -90,11 +96,7 @@ impl Command {
             }
             Self::Password { room, config } => {
                 let client = config::read(&config)?;
-                let password = rpassword::prompt_password("Network password: ")?;
-                ensure!(
-                    password == rpassword::prompt_password("Confirm password: ")?,
-                    "passwords do not match"
-                );
+                let password = new_password()?;
                 rooms::request(&client, RoomOperation::SetPassword { room, password }).await?;
                 println!("Network password updated.");
                 return Ok(());
@@ -116,4 +118,13 @@ impl Command {
         }
         Ok(())
     }
+}
+
+fn new_password() -> Result<String> {
+    let password = rpassword::prompt_password("Network password: ")?;
+    ensure!(
+        password == rpassword::prompt_password("Confirm password: ")?,
+        "passwords do not match"
+    );
+    Ok(password)
 }

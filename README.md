@@ -44,11 +44,13 @@ sudo ./target/release/ferrumnet-ui
 
 Enter the **server address**, **network name**, and **network password**, then select **Connect**. A hostname such as `coord.example.com` uses HTTPS automatically. The client creates a device identity, joins the network, receives an IPv4 address, and starts the tunnel. It reuses that identity when connecting to the same server and network again. The password is never written to the profile.
 
+To start a new room, select **Create a network**, fill in the same three fields with the new name and password, and select **Create and connect**. Open **Server creation token** if the coordinator requires a token for the new device. The client enrolls your device as the owner and opens the tunnel as soon as the room is ready.
+
 The peer list displays reachable addresses and the direct UDP or DERP path. **Disconnect** releases the tunnel and its routes. Launch with `--config <path>` to open the advanced workspace for existing TOML profiles, room management, and invitation codes.
 
 ## Quick start
 
-This example runs the coordinator on Linux at `https://coord.example.com`. Replace that domain with your own. The person setting up the network creates the room and sets its password once. Everyone else can use the desktop app or the `connect` command.
+This example runs the coordinator on Linux at `https://coord.example.com`. Replace that domain with your own. The person setting up the network creates the room with a password. Everyone else can use the desktop app or the `connect` command.
 
 ### 1. Set up the coordinator
 
@@ -89,14 +91,16 @@ coord.example.com {
 
 By default, the example enables rooms and stores their invitations, device credentials, and assigned IP addresses in `config/rooms.toml`. The coordinator must be able to write to the directory containing this file. Keep the state file and configuration out of Git and restrict access to them.
 
-For a new server with no enrolled devices, generate a room creation token on the coordinator before starting it.
+To let anyone who can reach the coordinator create a password-protected room, set `allow_public_room_creation = true` in the same configuration. This option is off by default. Keep it off if creation should be limited to enrolled profiles and people with the server creation token.
+
+For a new server using token-based creation, generate the token on the coordinator before starting it.
 
 ```sh
 umask 077
 ./target/release/ferrumnet-server room-key > config/room-creation.key
 ```
 
-Set `room_creation_token` to the generated value near the top of `config/server.toml`. Only the operator creating the first room needs this token. Once a device is enrolled, it can create its own rooms using its client configuration. An existing manually enrolled device can create the first room without a separate creation token.
+Set `room_creation_token` to the generated value near the top of `config/server.toml`. An unenrolled device needs this token when self-service creation is off. An enrolled device can create rooms using its existing profile. The quick desktop workflow creates a separate profile for each network, so use the token when creating another network on a restricted server, or use the advanced workspace with an enrolled profile.
 
 Start the coordinator, then check its HTTPS endpoint from another terminal.
 
@@ -108,20 +112,21 @@ Start the coordinator, then check its HTTPS endpoint from another terminal.
 curl -fsS https://coord.example.com/health
 ```
 
-### 2. Create a network and set its password
+### 2. Create a network
 
-On Alice's computer, create the room `game-night`. Keep the resulting owner profile and invitation file private.
+On Alice's computer, open the desktop app and choose **Create a network**. Enter `coord.example.com`, the new name `game-night`, and a password of at least 8 characters and at most 128 bytes. If your server uses token-based creation, paste the contents of `config/room-creation.key` into **Server creation token**. Select **Create and connect**.
+
+The CLI can also create the room and set its password in a single request.
 
 ```sh
 mkdir -p config
 umask 077
-./target/release/ferrumnet room create game-night --coordinator https://coord.example.com --name alice --config config/alice.toml --creation-token-file config/room-creation.key > config/game-night.invite
-./target/release/ferrumnet room password game-night --config config/alice.toml
+./target/release/ferrumnet room create game-night --password --coordinator https://coord.example.com --name alice --config config/alice.toml --creation-token-file config/room-creation.key > config/game-night.invite
 ```
 
-The password command prompts for the secret twice with input hidden. Use at least 8 characters and at most 128 bytes. An existing room only needs the second command, run with its owner's profile. The coordinator stores a salted Argon2id verifier in the room state file. Changing the password controls future password joins. Existing device enrollments and invitations remain valid.
+The command prompts for the password twice with input hidden and prints the invitation code to standard output. In Windows PowerShell, pipe it to `Set-Content -Encoding ascii config/game-night.invite` to save it. Omit `--creation-token-file` if self-service creation is enabled or if the profile is already enrolled. For an enrolled profile, pass its path with `--config`.
 
-Use `--creation-token-file` when bootstrapping with an unenrolled device. If Alice already has an enrolled client configuration, pass `--config config/alice.toml` without the coordinator, name, or creation token. The invitation code is written to standard output. In Windows PowerShell, you can pipe the create command to `Set-Content -Encoding ascii config/game-night.invite` to save it.
+For an existing room, use `ferrumnet room password game-night --config config/alice.toml` with its owner's profile. The coordinator stores a salted Argon2id verifier in the room state file. Changing the password controls future password joins. Existing device enrollments and invitations remain valid.
 
 Share only the server address, the room name, and the password with the people who will join. The coordinator enrolls each device automatically and assigns it a unique address from its configured subnet. The desktop app and CLI keep their automatic identities in the `ferrumnet/profiles` subdirectory of the user configuration directory.
 

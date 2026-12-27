@@ -12,7 +12,7 @@ use url::Url;
 
 use crate::{
     config::{self, ClientConfig, validate_name},
-    protocol::RoomOperation,
+    protocol::{RoomOperation, Value32},
 };
 
 use super::{SessionStatus, rooms, run_session};
@@ -25,19 +25,56 @@ pub async fn connect(
     status: Option<watch::Sender<Option<SessionStatus>>>,
     stop: impl Future<Output = Result<()>>,
 ) -> Result<()> {
+    ensure!(!password.is_empty(), "enter the network password");
+    let operation = RoomOperation::JoinPassword {
+        room: network.trim().into(),
+        password,
+    };
+    open(server, network, operation, status, stop).await
+}
+
+/// Create a password-protected network and open it with the saved owner identity.
+pub async fn create(
+    server: &str,
+    network: &str,
+    password: String,
+    creation_token: Option<Value32>,
+    status: Option<watch::Sender<Option<SessionStatus>>>,
+    stop: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    let operation = RoomOperation::Create {
+        room: network.trim().into(),
+        creation_token,
+        password: Some(password),
+    };
+    open(server, network, operation, status, stop).await
+}
+
+async fn open(
+    server: &str,
+    network: &str,
+    operation: RoomOperation,
+    status: Option<watch::Sender<Option<SessionStatus>>>,
+    stop: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    let creating = matches!(operation, RoomOperation::Create { .. });
     let mut stop = std::pin::pin!(stop);
     let client = tokio::select! {
         result = &mut stop => return result,
-        client = enroll(server, network, password) => client?,
+        client = enroll(server, network, operation) => client?,
     };
-    run_session(client, status, stop).await
+    let result = run_session(client, status, stop).await;
+    if creating {
+        result.context("network created, but the tunnel session failed")
+    } else {
+        result
+    }
 }
 
-async fn enroll(server: &str, network: &str, password: String) -> Result<ClientConfig> {
+async fn enroll(server: &str, network: &str, operation: RoomOperation) -> Result<ClientConfig> {
     let origin = server_url(server)?;
     let network = network.trim();
     validate_name(network)?;
-    ensure!(!password.is_empty(), "enter the network password");
     let profiles = dirs::config_dir()
         .context("could not locate the user configuration directory")?
         .join("ferrumnet")
@@ -45,15 +82,7 @@ async fn enroll(server: &str, network: &str, password: String) -> Result<ClientC
     std::fs::create_dir_all(&profiles).context("create the FerrumNet profile directory")?;
     let path = profile_path(&profiles, &origin, network);
     let client = cached_identity(&path, origin)?;
-    rooms::request(
-        &client,
-        RoomOperation::JoinPassword {
-            room: network.to_owned(),
-            password,
-        },
-    )
-    .await
-    .context("join network by password")?;
+    rooms::request(&client, operation).await?;
     Ok(client)
 }
 

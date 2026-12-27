@@ -90,6 +90,8 @@ pub enum RoomOperation {
     Create {
         room: String,
         creation_token: Option<Value32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        password: Option<String>,
     },
     Join {
         room: String,

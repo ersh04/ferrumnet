@@ -14,6 +14,8 @@ network = "172.30.240.0/24"
 rooms_file = "rooms.toml"
 # Generate an optional bootstrap token with ferrumnet-server room-key.
 # room_creation_token = "REPLACE_WITH_GENERATED_TOKEN"
+# Enable self-service creation of password-protected rooms by new devices.
+# allow_public_room_creation = true
 
 # Uncomment to enable a private standard DERP relay using its HTTPS origin.
 # derp_url = "https://derp.example.com"

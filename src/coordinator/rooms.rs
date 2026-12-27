@@ -44,6 +44,12 @@ const ROOM_OWNER_REQUIRED: Failure = (
     StatusCode::FORBIDDEN,
     "only the room owner can change its password",
 );
+const ROOM_EXISTS: Failure = (StatusCode::CONFLICT, "that room name is already in use");
+const ROOM_LIMIT: Failure = (StatusCode::CONFLICT, "coordinator room limit reached");
+const INVALID_PASSWORD: Failure = (
+    StatusCode::BAD_REQUEST,
+    "password must contain at least 8 characters and at most 128 bytes",
+);
 const INVALID_ROOM: Failure = (StatusCode::BAD_REQUEST, "invalid or reserved room name");
 const SAVE_FAILED: Failure = (
     StatusCode::INTERNAL_SERVER_ERROR,
@@ -240,27 +246,17 @@ impl Directory {
             RoomOperation::Create {
                 room,
                 creation_token,
+                password,
             } => {
-                if known.is_none()
-                    && !config
-                        .room_creation_token
-                        .zip(*creation_token)
-                        .is_some_and(|(expected, supplied)| expected.matches(supplied))
-                {
-                    return Err((
-                        StatusCode::FORBIDDEN,
-                        "a registered device or room creation token is required",
-                    ));
-                }
+                let password_protected = password.is_some();
+                check_create(config, known.is_some(), *creation_token, password_protected)?;
                 check_name(room)?;
                 let invite = match next.rooms.get(room) {
-                    Some(existing) if existing.owner == request.key => existing.invite,
-                    Some(_) => {
-                        return Err((StatusCode::CONFLICT, "that room name is already in use"));
+                    Some(existing) if !password_protected && existing.owner == request.key => {
+                        existing.invite
                     }
-                    None if next.rooms.len() >= MAX_ROOMS => {
-                        return Err((StatusCode::CONFLICT, "coordinator room limit reached"));
-                    }
+                    Some(_) => return Err(ROOM_EXISTS),
+                    None if next.rooms.len() >= MAX_ROOMS => return Err(ROOM_LIMIT),
                     None => {
                         let invite = Value32::random().map_err(|error| {
                             tracing::error!(%error, "could not generate room invitation");
@@ -272,7 +268,7 @@ impl Directory {
                                 owner: request.key,
                                 invite,
                                 members: BTreeSet::new(),
-                                password_hash: None,
+                                password_hash: prepared_password,
                             },
                         );
                         invite
@@ -379,13 +375,32 @@ impl Directory {
                 }
                 Ok(Some(verifier))
             }
+            RoomOperation::Create {
+                room,
+                creation_token,
+                password: Some(password),
+            } => {
+                check_name(room)?;
+                if !valid_password(password) {
+                    return Err(INVALID_PASSWORD);
+                }
+                {
+                    let catalog = self.catalog.lock().expect("room catalog lock poisoned");
+                    let known = catalog.authenticate(config, token, request)?;
+                    check_create(config, known.is_some(), *creation_token, true)?;
+                    if catalog.rooms.contains_key(room) {
+                        return Err(ROOM_EXISTS);
+                    }
+                    if catalog.rooms.len() >= MAX_ROOMS {
+                        return Err(ROOM_LIMIT);
+                    }
+                }
+                hash_password(password).map(Some)
+            }
             RoomOperation::SetPassword { room, password } => {
                 check_name(room)?;
                 if !valid_password(password) {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        "password must contain at least 8 characters and at most 128 bytes",
-                    ));
+                    return Err(INVALID_PASSWORD);
                 }
                 {
                     let catalog = self.catalog.lock().expect("room catalog lock poisoned");
@@ -400,15 +415,7 @@ impl Directory {
                         return Err(ROOM_OWNER_REQUIRED);
                     }
                 }
-                let random = Value32::random().map_err(|error| {
-                    tracing::error!(%error, "could not generate room password salt");
-                    SAVE_FAILED
-                })?;
-                let salt = SaltString::encode_b64(&random.0[..16]).map_err(|_| SAVE_FAILED)?;
-                let encoded = hasher()
-                    .hash_password(password.as_bytes(), &salt)
-                    .map_err(|_| SAVE_FAILED)?;
-                Ok(Some(encoded.to_string()))
+                hash_password(password).map(Some)
             }
             _ => Ok(None),
         }
@@ -436,6 +443,40 @@ impl Directory {
         window.attempts += 1;
         Ok(window.started)
     }
+}
+
+fn check_create(
+    config: &ServerConfig,
+    enrolled: bool,
+    creation_token: Option<Value32>,
+    password_protected: bool,
+) -> Result<(), Failure> {
+    if enrolled
+        || (password_protected && config.allow_public_room_creation)
+        || config
+            .room_creation_token
+            .zip(creation_token)
+            .is_some_and(|(expected, supplied)| expected.matches(supplied))
+    {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::FORBIDDEN,
+            "a registered device profile or server room creation token is required",
+        ))
+    }
+}
+
+fn hash_password(password: &str) -> Result<String, Failure> {
+    let random = Value32::random().map_err(|error| {
+        tracing::error!(%error, "could not generate room password salt");
+        SAVE_FAILED
+    })?;
+    let salt = SaltString::encode_b64(&random.0[..16]).map_err(|_| SAVE_FAILED)?;
+    let encoded = hasher()
+        .hash_password(password.as_bytes(), &salt)
+        .map_err(|_| SAVE_FAILED)?;
+    Ok(encoded.to_string())
 }
 
 fn valid_password(password: &str) -> bool {
