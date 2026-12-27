@@ -211,9 +211,7 @@ impl Desktop {
         if token.is_empty() {
             Ok(None)
         } else {
-            Value32::decode(token)
-                .context("invalid server room creation token")
-                .map(Some)
+            config::parse_room_creation_token(token).map(Some)
         }
     }
 

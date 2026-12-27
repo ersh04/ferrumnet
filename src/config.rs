@@ -11,7 +11,10 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use ipnet::Ipv4Net;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{self, DeserializeOwned},
+};
 use url::Url;
 
 use crate::protocol::{MAX_CANDIDATES, Value32};
@@ -25,6 +28,7 @@ pub struct ServerConfig {
     pub network: Ipv4Net,
     pub derp_url: Option<Url>,
     pub rooms_file: Option<PathBuf>,
+    #[serde(default, deserialize_with = "deserialize_room_creation_token")]
     pub room_creation_token: Option<Value32>,
     #[serde(default)]
     pub allow_public_room_creation: bool,
@@ -73,6 +77,35 @@ impl ServerConfig {
         );
         validate_members(self.network, &self.members)
     }
+}
+
+/// Read an administrator-provided token in FerrumNet or OpenSSL format.
+pub fn parse_room_creation_token(text: &str) -> Result<Value32> {
+    let text = text.trim();
+    let token = if text.len() == 64 {
+        let mut bytes = [0; 32];
+        hex::decode_to_slice(text, &mut bytes)
+            .ok()
+            .map(|()| Value32(bytes))
+    } else {
+        Value32::decode(text)
+    };
+    token.context(
+        "invalid server room creation token (use 43 Base64URL or 64 hexadecimal characters)",
+    )
+}
+
+fn deserialize_room_creation_token<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Value32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer)?
+        .as_deref()
+        .map(parse_room_creation_token)
+        .transpose()
+        .map_err(de::Error::custom)
 }
 
 /// Check static and automatically enrolled devices together for allocation conflicts.
@@ -246,4 +279,35 @@ pub fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
             line.unwrap_or(1)
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn room_creation_accepts_base64url_and_hex_tokens() -> Result<()> {
+        const SERVER: &str = r#"
+listen = "127.0.0.1:8080"
+rendezvous_listen = "127.0.0.1:3478"
+network = "172.30.240.0/24"
+rooms_file = "rooms.toml"
+"#;
+        let token = Value32([0xab; 32]);
+        let base64 = token.to_string();
+        let hex = hex::encode_upper(token.0);
+
+        for text in [&base64, &hex] {
+            assert!(parse_room_creation_token(&format!(" {text}\r\n"))? == token);
+            let config: ServerConfig =
+                toml::from_str(&format!("{SERVER}room_creation_token = \"{text}\"\n"))?;
+            config.validate()?;
+            assert!(config.room_creation_token == Some(token));
+        }
+
+        assert!(parse_room_creation_token(&"ab".repeat(16)).is_err());
+        assert!(parse_room_creation_token(&"zz".repeat(32)).is_err());
+        assert!(Value32::decode(&hex).is_none());
+        Ok(())
+    }
 }

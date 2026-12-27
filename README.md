@@ -100,7 +100,7 @@ umask 077
 ./target/release/ferrumnet-server room-key > config/room-creation.key
 ```
 
-Set `room_creation_token` to the generated value near the top of `config/server.toml`. An unenrolled device needs this token when self-service creation is off. An enrolled device can create rooms using its existing profile. The quick desktop workflow creates a separate profile for each network, so use the token when creating another network on a restricted server, or use the advanced workspace with an enrolled profile.
+Set `room_creation_token` to the generated value near the top of `config/server.toml`. Room creation tokens can use the 43-character Base64URL output of `ferrumnet-server room-key` or the 64-character hexadecimal output of `openssl rand -hex 32`. The desktop field and `--creation-token-file` accept both formats. An unenrolled device needs this token when self-service creation is off. An enrolled device can create rooms using its existing profile. The quick desktop workflow creates a separate profile for each network, so use the token when creating another network on a restricted server, or use the advanced workspace with an enrolled profile.
 
 Start the coordinator, then check its HTTPS endpoint from another terminal.
 

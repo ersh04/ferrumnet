@@ -74,3 +74,10 @@ pub fn read_code(path: &Path) -> Result<Value32> {
     let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     Value32::decode(text.trim()).with_context(|| format!("invalid room code in {}", path.display()))
 }
+
+/// Read the same creation token accepted in the server configuration and desktop app.
+pub fn read_creation_token(path: &Path) -> Result<Value32> {
+    let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    config::parse_room_creation_token(&text)
+        .with_context(|| format!("read room creation token from {}", path.display()))
+}

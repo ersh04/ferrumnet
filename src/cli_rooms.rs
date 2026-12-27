@@ -72,7 +72,7 @@ impl Command {
                 let password = password.then(new_password).transpose()?;
                 let creation_token = creation_token_file
                     .as_deref()
-                    .map(rooms::read_code)
+                    .map(rooms::read_creation_token)
                     .transpose()?;
                 (
                     rooms::identity(&identity.config, identity.coordinator, identity.name)?,
