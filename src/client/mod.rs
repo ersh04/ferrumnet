@@ -1,0 +1,384 @@
+//! User-space packet switch between the OS tunnel, direct UDP, and DERP.
+
+mod control;
+mod peer;
+mod relay;
+
+use std::{
+    collections::{HashMap, HashSet},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use boringtun::noise::TunnResult;
+use ferrumnet::{
+    config::{ClientConfig, valid_endpoint, validate_url},
+    protocol::{
+        Datagram, LEASE, MAX_DATAGRAM, MTU, NetworkMap, Probe, Value32, direct_packet,
+        parse_datagram,
+    },
+};
+use tokio::{net::UdpSocket, sync::mpsc, time};
+use tun_rs::{AsyncDevice, DeviceBuilder};
+
+use self::{
+    control::{Control, Update, check_overlap},
+    peer::{Peer, Route, addresses},
+    relay::{Relay, RelayPacket},
+};
+
+pub async fn run(config: ClientConfig) -> Result<()> {
+    config.validate()?;
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .map_err(|_| anyhow::anyhow!("TLS crypto provider was already initialized"))?;
+    let udp = Arc::new(
+        UdpSocket::bind(
+            config
+                .udp_bind
+                .unwrap_or(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
+        )
+        .await
+        .context("bind client UDP socket")?,
+    );
+    let config = Arc::new(config);
+    let control = Control::new(config.clone(), udp.clone())?;
+    let initial = match control.sync(None).await? {
+        Update::Map(map) => map,
+        Update::Revoked => bail!("client is not enrolled or its token was rejected"),
+    };
+
+    let network = initial.network;
+    let local_address = initial.address;
+    check_overlap(network)?;
+    // The connected route contains only the overlay subnet. No default route or DNS is set.
+    let tun = DeviceBuilder::new()
+        .ipv4(local_address, network.prefix_len(), None)
+        .mtu(MTU as u16)
+        .build_async()
+        .context("create TUN interface; run with network administration privileges")?;
+    tracing::info!(address = %local_address, %network, udp = %udp.local_addr()?, "FerrumNet tunnel ready");
+
+    let (updates_tx, mut updates) = mpsc::channel(1);
+    let sync_task = tokio::spawn(control.run(network, updates_tx));
+    let mut plane = DataPlane::new(network, local_address, tun, udp, &config);
+    let session = async {
+        plane.apply_map(initial)?;
+        let mut probe_timer = time::interval(Duration::from_secs(1));
+        probe_timer.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+        let mut wg_timer = time::interval(Duration::from_millis(250));
+        wg_timer.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+        let mut udp_frame = [0; MAX_DATAGRAM + 1];
+        let mut tun_frame = [0; MTU + 1];
+        let mut last_sync = Instant::now();
+        let mut shutdown = std::pin::pin!(ferrumnet::shutdown());
+
+        loop {
+            tokio::select! {
+                result = &mut shutdown => return result,
+                update = updates.recv() => {
+                    match update.context("coordinator sync task stopped")? {
+                        Update::Map(map) => {
+                            if map.address != local_address || map.network != network {
+                                bail!("network assignment changed; restart the client");
+                            }
+                            plane.apply_map(map)?;
+                            last_sync = Instant::now();
+                        }
+                        Update::Revoked => bail!("coordinator revoked this client"),
+                    }
+                }
+                _ = probe_timer.tick() => {
+                    if last_sync.elapsed() >= LEASE {
+                        // Fail closed on stale membership and relay policy. Polling can recover.
+                        plane.clear();
+                    }
+                    plane.probe()?;
+                }
+                _ = wg_timer.tick() => plane.tick().await?,
+                result = plane.io.tun.recv(&mut tun_frame) => plane.local_packet(&tun_frame[..result?]).await?,
+                result = plane.io.udp.recv_from(&mut udp_frame) => {
+                    match result {
+                        Ok((size, SocketAddr::V4(from))) => plane.direct_packet(from, &udp_frame[..size]).await?,
+                        Ok(_) => {}
+                        Err(error) if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionRefused
+                                | std::io::ErrorKind::NetworkUnreachable
+                                | std::io::ErrorKind::HostUnreachable
+                        ) => {}
+                        Err(error) => return Err(error).context("receive peer UDP"),
+                    }
+                }
+                packet = Relay::receive(plane.io.relay.as_mut()) => plane.relay_packet(packet).await?,
+            }
+        }
+    }.await;
+    sync_task.abort();
+    session
+}
+
+struct DataPlane {
+    io: PacketIo,
+    peers: HashMap<Value32, Peer>,
+    by_ip: HashMap<Ipv4Addr, Value32>,
+    by_derp_key: HashMap<Value32, Value32>,
+    private: Value32,
+    derp_private: Value32,
+    next_index: u32,
+}
+
+struct PacketIo {
+    network: ipnet::Ipv4Net,
+    local_address: Ipv4Addr,
+    local_key: Value32,
+    tun: AsyncDevice,
+    udp: Arc<UdpSocket>,
+    relay: Option<Relay>,
+}
+
+impl DataPlane {
+    fn new(
+        network: ipnet::Ipv4Net,
+        local_address: Ipv4Addr,
+        tun: AsyncDevice,
+        udp: Arc<UdpSocket>,
+        config: &ClientConfig,
+    ) -> Self {
+        Self {
+            io: PacketIo {
+                network,
+                local_address,
+                local_key: config.key(),
+                tun,
+                udp,
+                relay: None,
+            },
+            peers: HashMap::new(),
+            by_ip: HashMap::new(),
+            by_derp_key: HashMap::new(),
+            private: config.private_key,
+            derp_private: config.derp_private_key,
+            next_index: 1,
+        }
+    }
+
+    fn apply_map(&mut self, map: NetworkMap) -> Result<()> {
+        if let Some(url) = &map.derp_url {
+            validate_url(url, true)?;
+        }
+        if self.io.relay.as_ref().map(|relay| &relay.url) != map.derp_url.as_ref() {
+            if map.derp_url.is_none() {
+                tracing::info!("DERP disabled by coordinator");
+            }
+            self.io.relay = map.derp_url.map(|url| Relay::start(url, self.derp_private));
+        }
+
+        let keys: HashSet<_> = map.peers.iter().map(|info| info.key).collect();
+        self.peers.retain(|key, peer| {
+            let keep = keys.contains(key);
+            if !keep {
+                tracing::info!(peer = %peer.info.name, address = %peer.info.address, "peer left");
+            }
+            keep
+        });
+        self.by_ip.clear();
+        self.by_derp_key.clear();
+        for info in map.peers {
+            self.by_ip.insert(info.address, info.key);
+            self.by_derp_key.insert(info.derp_key, info.key);
+            if let Some(peer) = self.peers.get_mut(&info.key) {
+                peer.update(info);
+            } else {
+                tracing::info!(peer = %info.name, address = %info.address, "peer joined");
+                self.peers
+                    .insert(info.key, Peer::new(info, self.private, self.next_index));
+                // BoringTun reserves the low eight bits for rotating session indexes.
+                self.next_index = (self.next_index + 1) & 0x00ff_ffff;
+            }
+        }
+        Ok(())
+    }
+
+    fn clear(&mut self) {
+        if self.io.relay.is_some() || !self.peers.is_empty() {
+            tracing::warn!("membership lease expired; suspending peer traffic");
+        }
+        self.peers.clear();
+        self.by_ip.clear();
+        self.by_derp_key.clear();
+        self.io.relay = None;
+    }
+
+    fn probe(&mut self) -> Result<()> {
+        let now = Instant::now();
+        for peer in self.peers.values_mut() {
+            for (endpoint, probe) in peer.path.challenges(now, self.io.local_key, &peer.info)? {
+                self.io
+                    .send_udp(endpoint, &probe.encode(peer.info.discovery_key));
+            }
+        }
+        Ok(())
+    }
+
+    async fn local_packet(&mut self, packet: &[u8]) -> Result<()> {
+        let Some((source, destination)) = addresses(packet) else {
+            return Ok(());
+        };
+        if source != self.io.local_address || packet.len() > MTU {
+            return Ok(());
+        }
+        let Some(key) = self.by_ip.get(&destination) else {
+            return Ok(());
+        };
+        let peer = self.peers.get_mut(key).expect("peer address index");
+        let now = Instant::now();
+        if let Some(route) = peer.path.route(now, self.io.relay_ready()) {
+            self.io.encapsulate(peer, route, packet).await?;
+        } else {
+            peer.queue(now, packet);
+        }
+        Ok(())
+    }
+
+    async fn direct_packet(&mut self, from: SocketAddrV4, frame: &[u8]) -> Result<()> {
+        if !valid_endpoint(&from) || self.io.network.contains(from.ip()) {
+            return Ok(());
+        }
+        let now = Instant::now();
+        match parse_datagram(frame) {
+            Some(Datagram::Probe(probe)) if probe.to == self.io.local_key => {
+                if let Some(peer) = self.peers.get_mut(&probe.from)
+                    && Probe::authentic(frame, peer.info.discovery_key)
+                    && let Some(reply) = peer.path.receive(probe, now, from)
+                {
+                    self.io
+                        .send_udp(from, &reply.encode(peer.info.discovery_key));
+                }
+            }
+            Some(Datagram::WireGuard { from: key, packet }) => {
+                if let Some(peer) = self.peers.get_mut(&key)
+                    && peer.path.accepts(now, from)
+                {
+                    self.io
+                        .decapsulate(peer, Route::Direct(from), packet)
+                        .await?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn relay_packet(&mut self, packet: RelayPacket) -> Result<()> {
+        if let Some(key) = self.by_derp_key.get(&packet.peer)
+            && let Some(peer) = self.peers.get_mut(key)
+        {
+            self.io
+                .decapsulate(peer, Route::Derp, &packet.ciphertext)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn tick(&mut self) -> Result<()> {
+        let now = Instant::now();
+        let relay_ready = self.io.relay_ready();
+        let mut buffer = [0; MAX_DATAGRAM];
+        for peer in self.peers.values_mut() {
+            let route = peer.path.route(now, relay_ready);
+            if peer.last_route != route {
+                tracing::info!(peer = %peer.info.name, address = %peer.info.address, ?route, "peer path changed");
+                peer.last_route = route;
+            }
+            if let Some(route) = route {
+                let result = peer.tunnel.update_timers(&mut buffer);
+                self.io.deliver(&peer.info, route, result).await?;
+                while let Some(packet) = peer.pop(now) {
+                    self.io.encapsulate(peer, route, &packet).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl PacketIo {
+    fn relay_ready(&self) -> bool {
+        self.relay.as_ref().is_some_and(Relay::ready)
+    }
+
+    fn send_udp(&self, endpoint: SocketAddrV4, frame: &[u8]) {
+        // UDP is best-effort. A full socket buffer must not block other peers.
+        if let Err(error) = self.udp.try_send_to(frame, endpoint.into())
+            && error.kind() != std::io::ErrorKind::WouldBlock
+        {
+            tracing::debug!(%endpoint, %error, "UDP send failed");
+        }
+    }
+
+    async fn encapsulate(&self, peer: &mut Peer, route: Route, packet: &[u8]) -> Result<()> {
+        let mut buffer = [0; MAX_DATAGRAM];
+        self.deliver(
+            &peer.info,
+            route,
+            peer.tunnel.encapsulate(packet, &mut buffer),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn decapsulate(&self, peer: &mut Peer, route: Route, packet: &[u8]) -> Result<()> {
+        let source = match route {
+            Route::Direct(from) => Some((*from.ip()).into()),
+            Route::Derp => None,
+        };
+        let mut buffer = [0; MAX_DATAGRAM];
+        let mut result = peer.tunnel.decapsulate(source, packet, &mut buffer);
+        // BoringTun may release buffered packets after completing a handshake.
+        while self.deliver(&peer.info, route, result).await? {
+            result = peer.tunnel.decapsulate(None, &[], &mut buffer);
+        }
+        Ok(())
+    }
+
+    async fn deliver(
+        &self,
+        peer: &ferrumnet::protocol::PeerInfo,
+        route: Route,
+        result: TunnResult<'_>,
+    ) -> Result<bool> {
+        match result {
+            TunnResult::WriteToNetwork(packet) => {
+                match route {
+                    Route::Direct(endpoint) => {
+                        self.send_udp(endpoint, &direct_packet(self.local_key, packet))
+                    }
+                    Route::Derp => {
+                        if let Some(relay) = &self.relay {
+                            relay.send(peer.derp_key, packet);
+                        }
+                    }
+                }
+                return Ok(true);
+            }
+            TunnResult::WriteToTunnelV4(packet, _) => {
+                // A valid WireGuard peer may only inject its own assigned source address.
+                if addresses(packet) == Some((peer.address, self.local_address)) {
+                    let written = self
+                        .tun
+                        .send(packet)
+                        .await
+                        .context("write IP packet to TUN")?;
+                    ensure!(written == packet.len(), "short TUN packet write");
+                }
+            }
+            TunnResult::Err(error) => tracing::trace!(?error, "BoringTun dropped a packet"),
+            TunnResult::Done | TunnResult::WriteToTunnelV6(..) => {}
+        }
+        Ok(false)
+    }
+}
