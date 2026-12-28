@@ -17,6 +17,8 @@ use tokio::{
 };
 use url::Url;
 
+#[path = "desktop/branding.rs"]
+mod branding;
 #[path = "desktop/saved.rs"]
 mod saved;
 #[path = "desktop/tray.rs"]
@@ -44,9 +46,16 @@ struct Args {
 fn main() -> eframe::Result {
     let args = Args::parse();
     let runtime = Runtime::new().map_err(|error| eframe::Error::AppCreation(error.into()))?;
+    const ICON_SIZE: u32 = 128;
+    let icon = std::sync::Arc::new(egui::IconData {
+        rgba: branding::icon(ICON_SIZE),
+        width: ICON_SIZE,
+        height: ICON_SIZE,
+    });
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id("org.ferrumnet.desktop")
+            .with_icon(icon.clone())
             .with_inner_size([920.0, 660.0])
             .with_min_inner_size([700.0, 540.0]),
         ..Default::default()
@@ -56,7 +65,12 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             style(&cc.egui_ctx);
-            Ok(Box::new(Desktop::new(runtime, args.config)))
+            let logo = cc.egui_ctx.load_texture(
+                "ferrumnet-logo",
+                egui::ColorImage::from_rgba_unmultiplied([ICON_SIZE as usize; 2], &icon.rgba),
+                egui::TextureOptions::LINEAR,
+            );
+            Ok(Box::new(Desktop::new(runtime, args.config, logo)))
         }),
     )
 }
@@ -75,6 +89,7 @@ enum RoomAction {
 
 struct Desktop {
     runtime: Runtime,
+    logo: egui::TextureHandle,
     advanced: bool,
     tray: Option<Result<tray::Tray>>,
     quitting: bool,
@@ -102,9 +117,10 @@ struct Desktop {
 }
 
 impl Desktop {
-    fn new(runtime: Runtime, profile: Option<PathBuf>) -> Self {
+    fn new(runtime: Runtime, profile: Option<PathBuf>, logo: egui::TextureHandle) -> Self {
         let mut desktop = Self {
             runtime,
+            logo,
             advanced: profile.is_some(),
             tray: None,
             quitting: false,
@@ -424,7 +440,10 @@ impl Desktop {
     }
 
     fn profile_panel(&mut self, ui: &mut egui::Ui, status: Option<&SessionStatus>) {
-        ui.heading(RichText::new("FerrumNet").size(27.0));
+        ui.horizontal(|ui| {
+            ui.image((self.logo.id(), egui::Vec2::splat(35.0)));
+            ui.heading(RichText::new("FerrumNet").size(27.0));
+        });
         ui.add_space(16.0);
         ui.label(RichText::new("Connection").strong());
         self.connection_status(ui, status);
@@ -519,6 +538,7 @@ impl Desktop {
                     ui.set_width(width);
                     ui.add_space(18.0);
                     ui.horizontal(|ui| {
+                        ui.image((self.logo.id(), egui::Vec2::splat(43.0)));
                         ui.heading(RichText::new("FerrumNet").size(32.0));
                         if self.tray.as_ref().is_some_and(Result::is_ok)
                             && ui.small_button("Minimize to tray").clicked()

@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/ferrumnet-logo.png" alt="FerrumNet logo" width="176">
+</p>
+
 # FerrumNet
 
 FerrumNet is an open-source IPv4 virtual network for games, local services, and connectivity between computers. It includes a coordinator and a command-line client written in Rust. The coordinator enrolls devices from room invitations, assigns IP addresses, and helps members of shared rooms find one another. Clients connect directly over UDP and encrypt traffic with [BoringTun](https://github.com/cloudflare/boringtun). If the direct path becomes unavailable, clients fall back to standard [DERP](https://github.com/tailscale/tailscale/tree/main/derp) and switch back when UDP recovers.

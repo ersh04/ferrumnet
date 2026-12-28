@@ -8,7 +8,7 @@ license = "MIT"
 default-run = "ferrumnet"
 
 [features]
-ui = ["dep:eframe", "dep:keyring", "dep:ksni", "dep:tray-icon"]
+ui = ["dep:eframe", "dep:image", "dep:keyring", "dep:ksni", "dep:tray-icon"]
 
 [[bin]]
 name = "ferrumnet-ui"
@@ -28,6 +28,7 @@ getrandom = "0.4"
 hex = "0.4"
 hmac = "0.12"
 if-addrs = "0.15"
+image = { version = "0.25", optional = true, default-features = false, features = ["png"] }
 ipnet = { version = "2", features = ["serde"] }
 mac_address = "1.1"
 netroute = "0.5"

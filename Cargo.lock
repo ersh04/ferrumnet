@@ -1453,6 +1453,7 @@ dependencies = [
  "hex",
  "hmac",
  "if-addrs",
+ "image",
  "ipnet",
  "keyring",
  "ksni",

@@ -5,6 +5,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use anyhow::{Context, Result};
 use eframe::egui;
 
+use super::branding;
+
 #[derive(Clone, Copy)]
 pub(super) enum Action {
     Open,
@@ -58,25 +60,6 @@ impl Tray {
     }
 }
 
-// A small monochrome FerrumNet mark on the application's accent color.
-fn icon_rgba() -> Vec<u8> {
-    let mut pixels = Vec::with_capacity(32 * 32 * 4);
-    for y in 0..32 {
-        for x in 0..32 {
-            let pixel = if (7..25).contains(&x)
-                && (7..25).contains(&y)
-                && (x < 11 || y < 11 || ((15..19).contains(&y) && x < 22))
-            {
-                [235, 250, 245, 255]
-            } else {
-                [37, 91, 79, 255]
-            };
-            pixels.extend_from_slice(&pixel);
-        }
-    }
-    pixels
-}
-
 #[cfg(target_os = "linux")]
 struct LinuxTray(Events);
 
@@ -89,16 +72,22 @@ impl ksni::Tray for LinuxTray {
         "FerrumNet".into()
     }
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        let mut pixels = icon_rgba();
-        for pixel in pixels.as_chunks_mut::<4>().0 {
-            pixel.rotate_right(1);
-        }
-        vec![ksni::Icon {
-            width: 32,
-            height: 32,
-            data: pixels,
-        }]
+        [32, 64]
+            .map(|size| {
+                let mut pixels = branding::icon(size);
+                // StatusNotifierItem pixmaps use ARGB byte order.
+                for pixel in pixels.as_chunks_mut::<4>().0 {
+                    pixel.rotate_right(1);
+                }
+                ksni::Icon {
+                    width: size as i32,
+                    height: size as i32,
+                    data: pixels,
+                }
+            })
+            .into()
     }
+
     fn activate(&mut self, _x: i32, _y: i32) {
         self.0.send(Action::Open);
     }
@@ -138,7 +127,7 @@ fn native_tray(events: Events) -> Result<tray_icon::TrayIcon> {
     let icon = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_tooltip("FerrumNet")
-        .with_icon(Icon::from_rgba(icon_rgba(), 32, 32)?)
+        .with_icon(Icon::from_rgba(branding::icon(32), 32, 32)?)
         .build()
         .context("register the system tray icon")?;
     let (open, disconnect, quit) = (
