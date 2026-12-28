@@ -2,16 +2,19 @@
 
 use std::{
     collections::HashSet,
-    fs::{self, OpenOptions},
+    fs,
     io::Write,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, ensure};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use ipnet::Ipv4Net;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{self, DeserializeOwned},
+};
 use url::Url;
 
 use crate::protocol::{MAX_CANDIDATES, Value32};
@@ -24,11 +27,16 @@ pub struct ServerConfig {
     pub rendezvous_public_port: Option<u16>,
     pub network: Ipv4Net,
     pub derp_url: Option<Url>,
+    pub rooms_file: Option<PathBuf>,
+    #[serde(default, deserialize_with = "deserialize_room_creation_token")]
+    pub room_creation_token: Option<Value32>,
+    #[serde(default)]
+    pub allow_public_room_creation: bool,
     #[serde(default)]
     pub members: Vec<Member>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Member {
     pub name: String,
@@ -56,40 +64,90 @@ impl ServerConfig {
             ensure!(url.path() == "/", "derp_url must be the relay origin");
         }
 
-        let mut addresses = HashSet::new();
-        let mut keys = HashSet::new();
-        let mut tokens = HashSet::new();
-        for member in &self.members {
-            validate_name(&member.name)?;
+        if let Some(token) = self.room_creation_token {
             ensure!(
-                self.network.contains(&member.address)
-                    && member.address != self.network.network()
-                    && member.address != self.network.broadcast(),
-                "invalid address for member {}",
-                member.name
+                self.rooms_file.is_some(),
+                "room_creation_token requires rooms_file"
             );
-            ensure!(addresses.insert(member.address), "duplicate member address");
-            ensure!(
-                member.key.0 != [0; 32] && member.derp_key.0 != [0; 32],
-                "member keys must be nonzero"
-            );
-            ensure!(
-                keys.insert(member.key) && keys.insert(member.derp_key),
-                "duplicate member key"
-            );
-            ensure!(
-                member.token.0 != [0; 32] && tokens.insert(member.token),
-                "zero or duplicate member token"
-            );
+            ensure!(token.0 != [0; 32], "room_creation_token must be nonzero");
         }
-        Ok(())
+        ensure!(
+            !self.allow_public_room_creation || self.rooms_file.is_some(),
+            "allow_public_room_creation requires rooms_file"
+        );
+        validate_members(self.network, &self.members)
     }
+}
+
+/// Read an administrator-provided token in FerrumNet or OpenSSL format.
+pub fn parse_room_creation_token(text: &str) -> Result<Value32> {
+    let text = text.trim();
+    let token = if text.len() == 64 {
+        let mut bytes = [0; 32];
+        hex::decode_to_slice(text, &mut bytes)
+            .ok()
+            .map(|()| Value32(bytes))
+    } else {
+        Value32::decode(text)
+    };
+    token.context(
+        "invalid server room creation token (use 43 Base64URL or 64 hexadecimal characters)",
+    )
+}
+
+fn deserialize_room_creation_token<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Value32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer)?
+        .as_deref()
+        .map(parse_room_creation_token)
+        .transpose()
+        .map_err(de::Error::custom)
+}
+
+/// Check static and automatically enrolled devices together for allocation conflicts.
+pub(crate) fn validate_members<'a>(
+    network: Ipv4Net,
+    members: impl IntoIterator<Item = &'a Member>,
+) -> Result<()> {
+    let mut addresses = HashSet::new();
+    let mut keys = HashSet::new();
+    let mut tokens = HashSet::new();
+    for member in members {
+        validate_name(&member.name)?;
+        ensure!(
+            network.contains(&member.address)
+                && member.address != network.network()
+                && member.address != network.broadcast(),
+            "invalid address for member {}",
+            member.name
+        );
+        ensure!(addresses.insert(member.address), "duplicate member address");
+        ensure!(
+            member.key.0 != [0; 32] && member.derp_key.0 != [0; 32],
+            "member keys must be nonzero"
+        );
+        ensure!(
+            keys.insert(member.key) && keys.insert(member.derp_key),
+            "duplicate member key"
+        );
+        ensure!(
+            member.token.0 != [0; 32] && tokens.insert(member.token),
+            "zero or duplicate member token"
+        );
+    }
+    Ok(())
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientConfig {
     pub coordinator: Url,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
     pub private_key: Value32,
     pub derp_private_key: Value32,
     pub token: Value32,
@@ -103,6 +161,7 @@ impl ClientConfig {
         validate_url(&coordinator, false)?;
         Ok(Self {
             coordinator,
+            device_name: None,
             private_key: Value32::random()?,
             derp_private_key: Value32::random()?,
             token: Value32::random()?,
@@ -113,6 +172,9 @@ impl ClientConfig {
 
     pub fn validate(&self) -> Result<()> {
         validate_url(&self.coordinator, false)?;
+        if let Some(name) = &self.device_name {
+            validate_name(name)?;
+        }
         ensure!(
             self.private_key.0 != [0; 32]
                 && self.derp_private_key.0 != [0; 32]
@@ -139,21 +201,24 @@ impl ClientConfig {
         public_key(self.derp_private_key)
     }
 
-    /// Use create_new so an enrollment command cannot overwrite an existing identity.
+    /// Publish a complete private profile without overwriting an existing identity.
     pub fn save_new(&self, path: &Path) -> Result<()> {
+        let directory = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         let serialized = toml::to_string_pretty(self)?;
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options
-            .open(path)
+        let mut staged = tempfile::NamedTempFile::new_in(directory)
+            .with_context(|| format!("stage {}", path.display()))?;
+        staged
+            .write_all(serialized.as_bytes())
+            .and_then(|_| staged.as_file().sync_all())
+            .with_context(|| format!("write {}", path.display()))?;
+        staged
+            .persist_noclobber(path)
+            .map_err(|error| error.error)
             .with_context(|| format!("create {}", path.display()))?;
-        file.write_all(serialized.as_bytes())
-            .with_context(|| format!("write {}", path.display()))
+        Ok(())
     }
 }
 
@@ -214,4 +279,35 @@ pub fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
             line.unwrap_or(1)
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn room_creation_accepts_base64url_and_hex_tokens() -> Result<()> {
+        const SERVER: &str = r#"
+listen = "127.0.0.1:8080"
+rendezvous_listen = "127.0.0.1:3478"
+network = "172.30.240.0/24"
+rooms_file = "rooms.toml"
+"#;
+        let token = Value32([0xab; 32]);
+        let base64 = token.to_string();
+        let hex = hex::encode_upper(token.0);
+
+        for text in [&base64, &hex] {
+            assert!(parse_room_creation_token(&format!(" {text}\r\n"))? == token);
+            let config: ServerConfig =
+                toml::from_str(&format!("{SERVER}room_creation_token = \"{text}\"\n"))?;
+            config.validate()?;
+            assert!(config.room_creation_token == Some(token));
+        }
+
+        assert!(parse_room_creation_token(&"ab".repeat(16)).is_err());
+        assert!(parse_room_creation_token(&"zz".repeat(32)).is_err());
+        assert!(Value32::decode(&hex).is_none());
+        Ok(())
+    }
 }

@@ -1,4 +1,6 @@
-//! Membership and endpoint exchange. The coordinator never receives WireGuard packets.
+//! Device enrollment, room membership, and endpoint exchange.
+
+mod rooms;
 
 use std::{
     collections::HashMap,
@@ -22,8 +24,8 @@ use tokio::net::{TcpListener, UdpSocket};
 use crate::{
     config::{ServerConfig, valid_endpoint},
     protocol::{
-        LEASE, MAX_CANDIDATES, NetworkMap, OBSERVE_LEN, PeerInfo, SyncRequest, Value32,
-        discovery_key, observation_ticket,
+        LEASE, MAX_CANDIDATES, NetworkMap, OBSERVE_LEN, PeerInfo, RoomError, RoomOperation,
+        RoomRequest, SyncRequest, Value32, discovery_key, observation_ticket,
     },
 };
 
@@ -42,6 +44,7 @@ struct Registry {
 
 struct Coordinator {
     config: ServerConfig,
+    directory: rooms::Directory,
     registry: Mutex<Registry>,
     discovery_master: Value32,
     public_udp_port: u16,
@@ -50,6 +53,7 @@ struct Coordinator {
 /// The HTTP service and the observation socket have independent lifetimes until shutdown.
 pub async fn serve(config: ServerConfig) -> Result<()> {
     config.validate()?;
+    let directory = rooms::Directory::open(&config)?;
     let tcp = TcpListener::bind(config.listen)
         .await
         .context("bind coordination HTTP")?;
@@ -61,6 +65,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
             .rendezvous_public_port
             .unwrap_or(udp.local_addr()?.port()),
         config,
+        directory,
         registry: Mutex::default(),
         discovery_master: Value32::random()?,
     });
@@ -68,6 +73,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
     tracing::info!(
         http = %tcp.local_addr()?, udp = %udp.local_addr()?,
         network = %state.config.network, derp = state.config.derp_url.is_some(),
+        rooms = state.config.rooms_file.is_some(),
         "coordinator ready"
     );
 
@@ -93,6 +99,7 @@ fn routes(state: Arc<Coordinator>) -> Router {
     Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/v1/sync", post(sync))
+        .route("/v1/rooms", post(room_operation))
         .route("/internal/derp/verify", post(verify_derp))
         .layer(DefaultBodyLimit::max(4096))
         .with_state(state)
@@ -103,21 +110,11 @@ async fn sync(
     headers: HeaderMap,
     Json(request): Json<SyncRequest>,
 ) -> Result<Response, StatusCode> {
-    let member = state
-        .config
-        .members
-        .iter()
-        .find(|member| member.key == request.key)
+    let token = bearer_token(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    let (address, visible) = state
+        .directory
+        .sync(&state.config, request.key, token)
         .ok_or(StatusCode::UNAUTHORIZED)?;
-    let token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .and_then(Value32::decode)
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-    if !token.matches(member.token) {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
     if request.candidates.len() > MAX_CANDIDATES {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -128,7 +125,7 @@ async fn sync(
     })?;
     let now = Instant::now();
     let mut registry = state.registry.lock().expect("registry lock poisoned");
-    let entry = registry.members.entry(member.key).or_insert(Presence {
+    let entry = registry.members.entry(request.key).or_insert(Presence {
         candidates: Vec::new(),
         observed: None,
         ticket: None,
@@ -145,15 +142,13 @@ async fn sync(
     if let Some(old_ticket) = entry.ticket.replace(new_ticket) {
         registry.tickets.remove(&old_ticket);
     }
-    registry.tickets.insert(new_ticket, member.key);
+    registry.tickets.insert(new_ticket, request.key);
 
-    let peers = state
-        .config
-        .members
+    let peers = visible
         .iter()
         .filter_map(|peer| {
             let entry = registry.members.get(&peer.key)?;
-            if peer.key == member.key || now.duration_since(entry.last_sync) >= LEASE {
+            if now.duration_since(entry.last_sync) >= LEASE {
                 return None;
             }
             let mut candidates = Vec::new();
@@ -173,12 +168,12 @@ async fn sync(
                 key: peer.key,
                 derp_key: peer.derp_key,
                 candidates,
-                discovery_key: discovery_key(state.discovery_master, member.key, peer.key),
+                discovery_key: discovery_key(state.discovery_master, request.key, peer.key),
             })
         })
         .collect();
     let map = NetworkMap {
-        address: member.address,
+        address,
         network: state.config.network,
         rendezvous_port: state.public_udp_port,
         ticket: new_ticket,
@@ -186,6 +181,67 @@ async fn sync(
         peers,
     };
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(map)).into_response())
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<Value32> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .and_then(Value32::decode)
+}
+
+async fn room_operation(
+    State(state): State<Arc<Coordinator>>,
+    headers: HeaderMap,
+    Json(request): Json<RoomRequest>,
+) -> Response {
+    let result = match bearer_token(&headers) {
+        None => Err((
+            StatusCode::UNAUTHORIZED,
+            "missing or invalid device credentials",
+        )),
+        Some(token)
+            if matches!(
+                &request.operation,
+                RoomOperation::Create {
+                    password: Some(_),
+                    ..
+                } | RoomOperation::JoinPassword { .. }
+                    | RoomOperation::SetPassword { .. }
+            ) =>
+        {
+            match state.directory.password_workers.clone().try_acquire_owned() {
+                Ok(permit) => tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    state.directory.operate(&state.config, token, request)
+                })
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::error!(%error, "password worker stopped");
+                    Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "password operation failed",
+                    ))
+                }),
+                Err(_) => Err((
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "password service is busy; try again shortly",
+                )),
+            }
+        }
+        Some(token) => state.directory.operate(&state.config, token, request),
+    };
+    match result {
+        Ok(reply) => ([(header::CACHE_CONTROL, "no-store")], Json(reply)).into_response(),
+        Err((status, message)) => (
+            status,
+            Json(RoomError {
+                message: message.into(),
+            }),
+        )
+            .into_response(),
+    }
 }
 
 async fn observe(socket: UdpSocket, state: Arc<Coordinator>) -> Result<()> {
@@ -232,11 +288,7 @@ async fn verify_derp(State(state): State<Arc<Coordinator>>, body: Bytes) -> Resp
             Some(Value32(key))
         });
     let allow = state.config.derp_url.is_some()
-        && state
-            .config
-            .members
-            .iter()
-            .any(|member| Some(member.derp_key) == valid_key);
+        && valid_key.is_some_and(|key| state.directory.has_derp_key(&state.config, key));
     Json(serde_json::json!({ "Allow": allow })).into_response()
 }
 
@@ -249,8 +301,8 @@ mod tests {
     };
     use tower::ServiceExt;
 
-    fn test_server(derp_enabled: bool) -> Router {
-        let config: ServerConfig = toml::from_str(&format!(
+    fn test_config(derp_enabled: bool) -> ServerConfig {
+        toml::from_str(&format!(
             r#"
 listen = "127.0.0.1:8080"
 rendezvous_listen = "127.0.0.1:3478"
@@ -272,19 +324,24 @@ token = "{}"
             Value32([2; 32]),
             Value32([3; 32]),
         ))
-        .expect("valid fixture");
+        .expect("valid fixture")
+    }
+
+    fn test_server(config: ServerConfig) -> Router {
         config.validate().expect("valid configuration");
+        let directory = rooms::Directory::open(&config).expect("open directory");
         routes(Arc::new(Coordinator {
             config,
+            directory,
             registry: Mutex::default(),
             discovery_master: Value32([4; 32]),
             public_udp_port: 3478,
         }))
     }
 
-    async fn sync_request(app: Router, token: Value32) -> Response {
+    async fn sync_request(app: Router, key: Value32, token: Value32) -> Response {
         let body = serde_json::to_string(&SyncRequest {
-            key: Value32([1; 32]),
+            key,
             candidates: vec![],
         })
         .unwrap();
@@ -302,11 +359,11 @@ token = "{}"
     #[tokio::test]
     async fn relay_policy_is_enforced_by_both_http_endpoints() {
         for enabled in [false, true] {
-            let app = test_server(enabled);
-            let unauthorized = sync_request(app.clone(), Value32([9; 32])).await;
+            let app = test_server(test_config(enabled));
+            let unauthorized = sync_request(app.clone(), Value32([1; 32]), Value32([9; 32])).await;
             assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
 
-            let response = sync_request(app.clone(), Value32([3; 32])).await;
+            let response = sync_request(app.clone(), Value32([1; 32]), Value32([3; 32])).await;
             assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
             let body = to_bytes(response.into_body(), 4096).await.unwrap();
             let map: NetworkMap = serde_json::from_slice(&body).unwrap();
@@ -328,5 +385,360 @@ token = "{}"
                 assert_eq!(decision["Allow"], enabled && member);
             }
         }
+    }
+
+    async fn room_request(
+        app: &Router,
+        device: u8,
+        operation: crate::protocol::RoomOperation,
+    ) -> Response {
+        room_request_with_mac(app, device, operation, None).await
+    }
+
+    async fn room_request_with_mac(
+        app: &Router,
+        device: u8,
+        operation: RoomOperation,
+        room_mac: Option<Value32>,
+    ) -> Response {
+        let body = serde_json::to_string(&RoomRequest {
+            key: Value32([device; 32]),
+            derp_key: Value32([device + 32; 32]),
+            name: Some(format!("device-{device}")),
+            room_mac,
+            operation,
+        })
+        .unwrap();
+        app.clone()
+            .oneshot(
+                Request::post("/v1/rooms")
+                    .header(
+                        header::AUTHORIZATION,
+                        format!("Bearer {}", Value32([device + 64; 32])),
+                    )
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn room_reply(
+        app: &Router,
+        device: u8,
+        operation: crate::protocol::RoomOperation,
+    ) -> crate::protocol::RoomReply {
+        let response = room_request(app, device, operation).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    async fn peer_addresses(
+        app: &Router,
+        device: u8,
+    ) -> (
+        std::net::Ipv4Addr,
+        std::collections::BTreeSet<std::net::Ipv4Addr>,
+    ) {
+        let response = sync_request(
+            app.clone(),
+            Value32([device; 32]),
+            Value32([device + 64; 32]),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let map: NetworkMap = serde_json::from_slice(&body).unwrap();
+        (
+            map.address,
+            map.peers.into_iter().map(|peer| peer.address).collect(),
+        )
+    }
+
+    #[tokio::test]
+    async fn protected_room_creation_enrolls_the_owner_and_applies_server_policy() -> Result<()> {
+        use crate::protocol::RoomOperation::{Create, JoinPassword};
+
+        let temp = tempfile::tempdir()?;
+        let bootstrap = Value32([8; 32]);
+        let config = |public| {
+            let mut config = test_config(false);
+            config.rooms_file = Some(temp.path().join("rooms.toml"));
+            config.room_creation_token = Some(bootstrap);
+            config.allow_public_room_creation = public;
+            config
+        };
+        let app = test_server(config(false));
+        const OWNER: u8 = 20;
+        const GUEST: u8 = 21;
+        const NEWCOMER: u8 = 22;
+        const PASSWORD: &str = "test creation password";
+        const OTHER: &str = "test replacement password";
+        let create = |room: &str, password: Option<&str>, creation_token| Create {
+            room: room.into(),
+            password: password.map(str::to_owned),
+            creation_token,
+        };
+
+        assert_eq!(
+            room_request(&app, OWNER, create("lan", Some(PASSWORD), None))
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            room_request(&app, OWNER, create("lan", Some("short"), Some(bootstrap)))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let sync = sync_request(app.clone(), Value32([OWNER; 32]), Value32([OWNER + 64; 32])).await;
+        assert_eq!(sync.status(), StatusCode::UNAUTHORIZED);
+
+        let owner = room_reply(&app, OWNER, create("lan", Some(PASSWORD), Some(bootstrap))).await;
+        assert_eq!(owner.rooms, ["lan"]);
+        assert!(owner.invite.is_some());
+        assert_eq!(peer_addresses(&app, OWNER).await.0, owner.address);
+        assert_eq!(
+            room_request(&app, OWNER, create("lan", Some(OTHER), None))
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+        drop(app);
+
+        let app = test_server(config(true));
+        let guest = room_reply(
+            &app,
+            GUEST,
+            JoinPassword {
+                room: "lan".into(),
+                password: PASSWORD.into(),
+            },
+        )
+        .await;
+        assert_eq!(guest.rooms, ["lan"]);
+        assert_ne!(guest.address, owner.address);
+        assert_eq!(
+            room_request(&app, NEWCOMER, create("public", None, None))
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let created = room_reply(&app, NEWCOMER, create("public", Some(PASSWORD), None)).await;
+        assert_eq!(created.rooms, ["public"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hardware_reservation_survives_leave_and_restart_and_is_room_scoped() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let config = || {
+            let mut config = test_config(false);
+            config.rooms_file = Some(temp.path().join("rooms.toml"));
+            config.allow_public_room_creation = true;
+            config
+        };
+        let app = test_server(config());
+        const OWNER: u8 = 20;
+        const MEMBER: u8 = 21;
+        const OTHER: u8 = 22;
+        let mac = Some(Value32([33; 32]));
+        let create = |room: &str| RoomOperation::Create {
+            room: room.into(),
+            password: Some("example room password".into()),
+            creation_token: None,
+        };
+        let join = |room: &str| RoomOperation::JoinPassword {
+            room: room.into(),
+            password: "example room password".into(),
+        };
+        room_reply(&app, OWNER, create("lan")).await;
+        room_reply(&app, OWNER, create("games")).await;
+        let first = room_request_with_mac(&app, MEMBER, join("lan"), mac).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let before = peer_addresses(&app, MEMBER).await.0;
+        room_reply(&app, MEMBER, RoomOperation::Leave { room: "lan".into() }).await;
+        drop(app);
+
+        let app = test_server(config());
+        let collision = room_request_with_mac(&app, OTHER, join("lan"), mac).await;
+        assert_eq!(collision.status(), StatusCode::CONFLICT);
+        let recovered = room_request_with_mac(&app, MEMBER, join("lan"), mac).await;
+        assert_eq!(recovered.status(), StatusCode::OK);
+        assert_eq!(peer_addresses(&app, MEMBER).await.0, before);
+        let separate = room_request_with_mac(&app, OTHER, join("games"), mac).await;
+        assert_eq!(separate.status(), StatusCode::OK);
+        assert_ne!(peer_addresses(&app, OTHER).await.0, before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rooms_enroll_devices_isolate_peers_and_survive_restart() -> Result<()> {
+        use crate::protocol::RoomOperation::{
+            Create, Join, JoinPassword, Leave, List, SetPassword,
+        };
+
+        struct TestDirectory(std::path::PathBuf);
+        impl Drop for TestDirectory {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let temp = TestDirectory(
+            std::env::temp_dir().join(format!("ferrumnet-test-{}", Value32::random()?)),
+        );
+        std::fs::create_dir(&temp.0)?;
+        let bootstrap = Value32([8; 32]);
+        let config = || {
+            let mut config = test_config(true);
+            config.rooms_file = Some(temp.0.join("rooms.toml"));
+            config.room_creation_token = Some(bootstrap);
+            config
+        };
+        let app = test_server(config());
+        const ALICE: u8 = 20;
+        const BOB: u8 = 21;
+        const CAROL: u8 = 22;
+        let create = |room: &str, creation_token| Create {
+            room: room.into(),
+            creation_token,
+            password: None,
+        };
+        let join = |room: &str, invite| Join {
+            room: room.into(),
+            invite,
+        };
+
+        assert_eq!(
+            room_request(&app, ALICE, create("lan", None))
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        const PASSWORD: &str = "test network password";
+        const NEW_PASSWORD: &str = "test updated network password";
+        let set_password = |password: &str| SetPassword {
+            room: "lan".into(),
+            password: password.into(),
+        };
+        let join_password = |password: &str| JoinPassword {
+            room: "lan".into(),
+            password: password.into(),
+        };
+
+        let alice = room_reply(&app, ALICE, create("lan", Some(bootstrap))).await;
+        let lan_invite = alice.invite.unwrap();
+        let retry = room_reply(&app, ALICE, create("lan", None)).await;
+        assert!(retry.invite == Some(lan_invite));
+        assert_eq!(retry.address, alice.address);
+        assert_eq!(
+            room_request(&app, BOB, join("lan", Value32([9; 32])))
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let unauthorized =
+            sync_request(app.clone(), Value32([BOB; 32]), Value32([BOB + 64; 32])).await;
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+        assert_eq!(
+            room_request(&app, BOB, join_password(PASSWORD))
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            room_request(&app, ALICE, set_password("short"))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        room_reply(&app, ALICE, set_password(PASSWORD)).await;
+        assert_eq!(
+            room_request(&app, BOB, join_password("wrong password"))
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            sync_request(app.clone(), Value32([BOB; 32]), Value32([BOB + 64; 32]))
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let bob = room_reply(&app, BOB, join("lan", lan_invite)).await;
+        assert_eq!(
+            room_request(&app, BOB, set_password(PASSWORD))
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        room_reply(&app, ALICE, set_password(NEW_PASSWORD)).await;
+        assert_eq!(
+            room_request(&app, CAROL, join_password(PASSWORD))
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        const DAVE: u8 = 23;
+        let dave = room_reply(&app, DAVE, join_password(NEW_PASSWORD)).await;
+        assert_eq!(dave.rooms, ["lan"]);
+        peer_addresses(&app, ALICE).await;
+        peer_addresses(&app, BOB).await;
+        assert_eq!(
+            peer_addresses(&app, DAVE).await.1,
+            [alice.address, bob.address].into()
+        );
+        room_reply(&app, DAVE, Leave { room: "lan".into() }).await;
+
+        let carol = room_reply(&app, CAROL, create("games", Some(bootstrap))).await;
+        let (_, peers) = peer_addresses(&app, CAROL).await;
+        assert!(peers.is_empty());
+        peer_addresses(&app, BOB).await;
+        assert_eq!(peer_addresses(&app, ALICE).await.1, [bob.address].into());
+        assert_eq!(peer_addresses(&app, CAROL).await.1, [].into());
+
+        let reply = room_reply(&app, BOB, join("games", carol.invite.unwrap())).await;
+        assert_eq!(reply.rooms, ["games", "lan"]);
+        assert_eq!(reply.address, bob.address);
+        assert_eq!(
+            peer_addresses(&app, BOB).await.1,
+            [alice.address, carol.address].into()
+        );
+        assert_eq!(peer_addresses(&app, ALICE).await.1, [bob.address].into());
+        assert_eq!(peer_addresses(&app, CAROL).await.1, [bob.address].into());
+
+        room_reply(&app, BOB, Leave { room: "lan".into() }).await;
+        assert!(peer_addresses(&app, ALICE).await.1.is_empty());
+        let saved = std::fs::read_to_string(temp.0.join("rooms.toml"))?;
+        assert!(saved.contains("$argon2id$"));
+        assert!(!saved.contains(PASSWORD));
+        assert!(!saved.contains(NEW_PASSWORD));
+        drop(app);
+        let restarted = test_server(config());
+        let reply = room_reply(&restarted, BOB, List).await;
+        assert_eq!(reply.address, bob.address);
+        assert_eq!(reply.rooms, ["games"]);
+        peer_addresses(&restarted, CAROL).await;
+        assert_eq!(
+            peer_addresses(&restarted, BOB).await.1,
+            [carol.address].into()
+        );
+        assert!(peer_addresses(&restarted, ALICE).await.1.is_empty());
+        let dave_rejoined = room_reply(&restarted, DAVE, join_password(NEW_PASSWORD)).await;
+        assert_eq!(dave_rejoined.address, dave.address);
+        let derp_request = Request::post("/internal/derp/verify").body(Body::from(
+            serde_json::json!({"NodePublic": format!("nodekey:{}", hex::encode([BOB + 32; 32]))})
+                .to_string(),
+        ))?;
+        let derp_response = restarted.oneshot(derp_request).await?;
+        let decision: serde_json::Value =
+            serde_json::from_slice(&to_bytes(derp_response.into_body(), 4096).await?)?;
+        assert_eq!(decision["Allow"], true);
+        Ok(())
     }
 }

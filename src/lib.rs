@@ -1,5 +1,6 @@
 //! Shared configuration, wire types, and coordinator implementation.
 
+pub mod client;
 pub mod config;
 pub mod coordinator;
 pub mod protocol;

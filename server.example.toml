@@ -6,10 +6,18 @@ rendezvous_listen = "0.0.0.0:3478"
 # Set this only if port forwarding exposes a different public UDP port.
 # rendezvous_public_port = 3478
 
-# Pick an unused RFC 1918 subnet and assign each member a distinct host address.
+# Pick an unused RFC 1918 subnet for automatic address assignment.
 network = "172.30.240.0/24"
+
+# The coordinator stores room invitations and automatically enrolled devices here.
+# Relative paths are resolved next to this configuration file.
+rooms_file = "rooms.toml"
+# Generate an optional bootstrap token with ferrumnet-server room-key.
+# room_creation_token = "REPLACE_WITH_GENERATED_TOKEN"
+# Enable self-service creation of password-protected rooms by new devices.
+# allow_public_room_creation = true
 
 # Uncomment to enable a private standard DERP relay using its HTTPS origin.
 # derp_url = "https://derp.example.com"
 
-# Append a [[members]] block from ferrumnet init for each client.
+# Existing manual [[members]] entries remain supported in the default room.

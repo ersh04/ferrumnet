@@ -74,6 +74,58 @@ pub struct SyncRequest {
     pub candidates: Vec<SocketAddrV4>,
 }
 
+/// Room operations use the same device bearer credential as synchronization.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomRequest {
+    pub key: Value32,
+    pub derp_key: Value32,
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_mac: Option<Value32>,
+    pub operation: RoomOperation,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RoomOperation {
+    Create {
+        room: String,
+        creation_token: Option<Value32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        password: Option<String>,
+    },
+    Join {
+        room: String,
+        invite: Value32,
+    },
+    JoinPassword {
+        room: String,
+        password: String,
+    },
+    SetPassword {
+        room: String,
+        password: String,
+    },
+    Leave {
+        room: String,
+    },
+    List,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct RoomReply {
+    pub address: Ipv4Addr,
+    pub rooms: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invite: Option<Value32>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct RoomError {
+    pub message: String,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct NetworkMap {
     pub address: Ipv4Addr,

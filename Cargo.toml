@@ -7,25 +7,40 @@ description = "Self-hosted peer-to-peer virtual IPv4 network"
 license = "MIT"
 default-run = "ferrumnet"
 
+[features]
+ui = ["dep:eframe", "dep:image", "dep:keyring", "dep:ksni", "dep:tray-icon"]
+
+[[bin]]
+name = "ferrumnet-ui"
+path = "src/bin/ferrumnet-ui.rs"
+required-features = ["ui"]
+
 [dependencies]
 anyhow = "1"
+argon2 = "0.5"
 axum = "0.8"
 base64 = "0.22"
 boringtun = "0.7.1"
 clap = { version = "4.6", features = ["derive"] }
+dirs = "6"
+eframe = { version = "0.33", optional = true, default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 getrandom = "0.4"
 hex = "0.4"
 hmac = "0.12"
 if-addrs = "0.15"
+image = { version = "0.25", optional = true, default-features = false, features = ["png"] }
 ipnet = { version = "2", features = ["serde"] }
+mac_address = "1.1"
 netroute = "0.5"
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
+rpassword = "7"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "system-proxy"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 socket2 = "0.6"
 subtle = "2"
+tempfile = "3"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 toml = "0.9"
 tracing = "0.1"
@@ -36,6 +51,24 @@ ts_tls_util = { package = "geiserx_ts_tls_util", version = "0.47.3" }
 ts_keys = { package = "geiserx_ts_keys", version = "0.47.3" }
 tun-rs = { version = "2.8.21", features = ["async_tokio", "wintun-embed"] }
 url = { version = "2", features = ["serde"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6", optional = true, features = ["async-secret-service", "async-io", "crypto-rust"] }
+ksni = { version = "0.3", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6", optional = true, features = ["apple-native"] }
+
+[target.'cfg(windows)'.dependencies.keyring]
+version = "3.6"
+optional = true
+features = ["windows-native"]
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+tray-icon = { version = "0.29", optional = true, default-features = false }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
