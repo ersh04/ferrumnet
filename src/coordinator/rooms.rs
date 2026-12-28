@@ -62,6 +62,8 @@ struct Room {
     owner: Value32,
     invite: Value32,
     members: BTreeSet<Value32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    hardware_reservations: BTreeMap<String, Value32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     password_hash: Option<String>,
 }
@@ -176,6 +178,8 @@ impl Directory {
             }
             // A static member may have been removed from server.toml during a restart.
             room.members.retain(|key| known.contains(key));
+            room.hardware_reservations
+                .retain(|_, key| known.contains(key));
         }
         Ok(Self {
             catalog: Mutex::new(catalog),
@@ -268,18 +272,14 @@ impl Directory {
                                 owner: request.key,
                                 invite,
                                 members: BTreeSet::new(),
+                                hardware_reservations: BTreeMap::new(),
                                 password_hash: prepared_password,
                             },
                         );
                         invite
                     }
                 };
-                let address = next.enroll(config, token, &request)?;
-                next.rooms
-                    .get_mut(room)
-                    .expect("created room")
-                    .members
-                    .insert(request.key);
+                let address = next.join(config, token, &request, room)?;
                 (address, Some(invite))
             }
             RoomOperation::Join { room, invite } => {
@@ -534,11 +534,26 @@ impl Catalog {
         room: &str,
     ) -> Result<Ipv4Addr, Failure> {
         let address = self.enroll(config, token, request)?;
-        self.rooms
-            .get_mut(room)
-            .expect("validated room")
-            .members
-            .insert(request.key);
+        let room = self.rooms.get_mut(room).expect("validated room");
+        // A hardware identifier is a reservation, while the saved keys prove ownership.
+        if let Some(mac) = request.room_mac
+            && !room
+                .hardware_reservations
+                .values()
+                .any(|key| *key == request.key)
+        {
+            let slot = room
+                .hardware_reservations
+                .entry(mac.to_string())
+                .or_insert(request.key);
+            if *slot != request.key {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "this device has a reserved room address; reconnect with its original profile",
+                ));
+            }
+        }
+        room.members.insert(request.key);
         Ok(address)
     }
 

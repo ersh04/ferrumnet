@@ -17,6 +17,16 @@ use tokio::{
 };
 use url::Url;
 
+#[path = "desktop/saved.rs"]
+mod saved;
+#[path = "desktop/tray.rs"]
+mod tray;
+
+enum SavedResult {
+    Updated(Vec<saved::Network>),
+    Connect(saved::Network, String),
+}
+
 const PANEL: Color32 = Color32::from_rgb(24, 34, 49);
 const BACKGROUND: Color32 = Color32::from_rgb(16, 23, 35);
 const BORDER: Color32 = Color32::from_rgb(51, 65, 85);
@@ -66,6 +76,12 @@ enum RoomAction {
 struct Desktop {
     runtime: Runtime,
     advanced: bool,
+    tray: Option<Result<tray::Tray>>,
+    quitting: bool,
+    saved_networks: Vec<saved::Network>,
+    saved_task: Option<JoinHandle<Result<SavedResult>>>,
+    remember: bool,
+    remember_on_connect: Option<(saved::Network, String)>,
     profile: String,
     coordinator: String,
     network: String,
@@ -90,6 +106,12 @@ impl Desktop {
         let mut desktop = Self {
             runtime,
             advanced: profile.is_some(),
+            tray: None,
+            quitting: false,
+            saved_networks: Vec::new(),
+            saved_task: None,
+            remember: true,
+            remember_on_connect: None,
             profile: profile
                 .unwrap_or_else(|| PathBuf::from("client.toml"))
                 .to_string_lossy()
@@ -113,6 +135,12 @@ impl Desktop {
         };
         if desktop.advanced && desktop.path().is_file() {
             desktop.open_profile();
+        }
+        if !desktop.advanced {
+            match saved::read() {
+                Ok(networks) => desktop.saved_networks = networks,
+                Err(error) => desktop.error(error),
+            }
         }
         desktop
     }
@@ -170,9 +198,9 @@ impl Desktop {
         }
     }
 
-    fn quick_connect(&mut self) -> Result<()> {
-        let server = self.coordinator.clone();
-        let network = self.network.clone();
+    fn quick_connect(&mut self, remember: bool) -> Result<()> {
+        let server = client::quick::server_url(&self.coordinator)?.to_string();
+        let network = self.network.trim().to_owned();
         let creating = self.room_action == RoomAction::Create;
         let token = if creating {
             self.creation_token()?
@@ -181,6 +209,15 @@ impl Desktop {
         };
         let password = std::mem::take(&mut self.network_password);
         self.bootstrap.clear();
+        self.remember_on_connect = remember.then(|| {
+            (
+                saved::Network {
+                    server: server.clone(),
+                    name: network.clone(),
+                },
+                password.clone(),
+            )
+        });
         self.start_connection(|status, cancelled| async move {
             if creating {
                 client::quick::create(
@@ -282,12 +319,63 @@ impl Desktop {
         Ok(())
     }
 
+    fn poll_saved(&mut self) {
+        if self
+            .saved_task
+            .as_ref()
+            .is_some_and(JoinHandle::is_finished)
+        {
+            let task = self.saved_task.take().expect("finished credential task");
+            match self.runtime.block_on(task) {
+                Ok(Ok(SavedResult::Updated(networks))) => self.saved_networks = networks,
+                Ok(Ok(SavedResult::Connect(network, password))) => {
+                    self.coordinator = network.server;
+                    self.network = network.name;
+                    self.network_password = password;
+                    self.room_action = RoomAction::Join;
+                    if let Err(error) = self.quick_connect(false) {
+                        self.error(error);
+                    }
+                }
+                Ok(Err(error)) => self.error(error),
+                Err(error) => self.error(error.into()),
+            }
+        }
+    }
+
+    fn tray_events(&mut self, ctx: &egui::Context) {
+        let tray = self
+            .tray
+            .get_or_insert_with(|| tray::Tray::new(ctx, &self.runtime));
+        let Ok(tray) = tray else { return };
+        let actions: Vec<_> = tray.actions.try_iter().collect();
+        for action in actions {
+            match action {
+                tray::Action::Open => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                tray::Action::Disconnect => self.disconnect(),
+                tray::Action::Quit => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+        if !self.quitting && ctx.input(|input| input.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+    }
+
     fn poll(&mut self) {
         if self
             .connection
             .as_ref()
             .is_some_and(|connection| connection.task.is_finished())
         {
+            self.remember_on_connect = None;
             let connection = self.connection.take().expect("finished connection");
             match self.runtime.block_on(connection.task) {
                 Ok(Ok(())) => self.feedback = None,
@@ -383,6 +471,44 @@ impl Desktop {
         });
     }
 
+    fn saved_panel(&mut self, ui: &mut egui::Ui) {
+        if self.saved_networks.is_empty() {
+            return;
+        }
+        let enabled = self.connection.is_none() && self.saved_task.is_none();
+        card().show(ui, |ui| {
+            ui.heading("Saved networks");
+            for network in &self.saved_networks {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(&network.name).strong());
+                        ui.label(RichText::new(&network.server).color(MUTED));
+                    });
+                    if ui
+                        .add_enabled(enabled, egui::Button::new("Connect"))
+                        .clicked()
+                    {
+                        let network = network.clone();
+                        self.saved_task = Some(self.runtime.spawn_blocking(move || {
+                            let password = network.password()?;
+                            Ok(SavedResult::Connect(network, password))
+                        }));
+                    }
+                    if ui
+                        .add_enabled(enabled, egui::Button::new("Forget"))
+                        .clicked()
+                    {
+                        let network = network.clone();
+                        self.saved_task =
+                            Some(self.runtime.spawn_blocking(move || {
+                                network.forget().map(SavedResult::Updated)
+                            }));
+                    }
+                });
+            }
+        });
+    }
+
     fn quick_panel(&mut self, ui: &mut egui::Ui, status: Option<&SessionStatus>) {
         let width = ui.available_width().min(470.0);
         ui.vertical_centered(|ui| {
@@ -392,7 +518,15 @@ impl Desktop {
                 |ui| {
                     ui.set_width(width);
                     ui.add_space(18.0);
-                    ui.heading(RichText::new("FerrumNet").size(32.0));
+                    ui.horizontal(|ui| {
+                        ui.heading(RichText::new("FerrumNet").size(32.0));
+                        if self.tray.as_ref().is_some_and(Result::is_ok)
+                            && ui.small_button("Minimize to tray").clicked()
+                        {
+                            ui.ctx()
+                                .send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                        }
+                    });
                     ui.add_space(14.0);
                     card().show(ui, |ui| {
                         let busy = self.connection.is_some();
@@ -438,6 +572,7 @@ impl Desktop {
                                     );
                                 });
                             }
+                            ui.checkbox(&mut self.remember, "Remember network and password");
                             password
                         });
                         ui.add_space(12.0);
@@ -455,7 +590,8 @@ impl Desktop {
                                     self.disconnect();
                                 }
                             } else {
-                                let ready = !self.coordinator.trim().is_empty()
+                                let ready = self.saved_task.is_none()
+                                    && !self.coordinator.trim().is_empty()
                                     && !self.network.trim().is_empty()
                                     && !self.network_password.is_empty();
                                 let enter = fields.inner.lost_focus()
@@ -473,7 +609,7 @@ impl Desktop {
                                     )
                                     .clicked()
                                     || (ready && enter);
-                                if submitted && let Err(error) = self.quick_connect() {
+                                if submitted && let Err(error) = self.quick_connect(self.remember) {
                                     self.error(error);
                                 }
                             }
@@ -483,6 +619,10 @@ impl Desktop {
                     if let Some((error, message)) = &self.feedback {
                         ui.add_space(10.0);
                         ui.label(RichText::new(message).color(if *error { ALERT } else { ACCENT }));
+                    }
+                    if !self.saved_networks.is_empty() {
+                        ui.add_space(12.0);
+                        self.saved_panel(ui);
                     }
                 },
             );
@@ -621,14 +761,24 @@ impl Desktop {
 
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.tray_events(ctx);
         self.poll();
-        if self.connection.is_some() || self.room_task.is_some() {
+        self.poll_saved();
+        if self.connection.is_some() || self.room_task.is_some() || self.saved_task.is_some() {
             ctx.request_repaint_after(Duration::from_millis(150));
         }
         let status = self
             .connection
             .as_ref()
             .and_then(|connection| connection.status.borrow().clone());
+        if status.as_ref().is_some_and(|status| status.synchronized)
+            && let Some((network, password)) = self.remember_on_connect.take()
+        {
+            self.saved_task = Some(
+                self.runtime
+                    .spawn_blocking(move || network.remember(&password).map(SavedResult::Updated)),
+            );
+        }
         if !self.advanced && status.is_some() {
             self.room_action = RoomAction::Join;
         }

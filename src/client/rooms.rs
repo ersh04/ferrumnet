@@ -3,6 +3,7 @@
 use std::{fs, path::Path};
 
 use anyhow::{Context, Result, bail, ensure};
+use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::{
@@ -51,6 +52,7 @@ pub async fn request(client: &ClientConfig, operation: RoomOperation) -> Result<
         key: client.key(),
         derp_key: client.derp_key(),
         name: client.device_name.clone(),
+        room_mac: room_mac(client, &operation),
         operation,
     };
     let response = http_client()?
@@ -68,6 +70,29 @@ pub async fn request(client: &ClientConfig, operation: RoomOperation) -> Result<
         bail!("room operation failed ({status}); check coordinator and proxy room support");
     }
     response.json().await.context("decode room membership")
+}
+
+// Scope the hardware address to the coordinator and room before sending it.
+fn room_mac(client: &ClientConfig, operation: &RoomOperation) -> Option<Value32> {
+    let room = match operation {
+        RoomOperation::Create { room, .. }
+        | RoomOperation::Join { room, .. }
+        | RoomOperation::JoinPassword { room, .. } => room,
+        _ => return None,
+    };
+    let mac = mac_address::MacAddressIterator::new()
+        .ok()?
+        .map(|address| address.bytes())
+        .filter(|address| *address != [0; 6] && address[0] & 1 == 0)
+        .min_by_key(|address| (address[0] & 2 != 0, *address))?;
+    let mut hash = Sha256::new();
+    hash.update(b"FerrumNet room MAC v1\0");
+    hash.update(client.coordinator.as_str());
+    hash.update([0]);
+    hash.update(room);
+    hash.update([0]);
+    hash.update(mac);
+    Some(Value32(hash.finalize().into()))
 }
 
 pub fn read_code(path: &Path) -> Result<Value32> {

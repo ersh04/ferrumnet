@@ -28,7 +28,17 @@ A build for the current platform places `ferrumnet` and `ferrumnet-server` in `t
 
 The FerrumNet desktop client runs on Windows, macOS, and Linux.
 
-**Linux and macOS**
+**Linux**
+
+```sh
+./scripts/build-ui.sh
+sudo setcap cap_net_admin+ep ./target/release/ferrumnet-ui
+./target/release/ferrumnet-ui
+```
+
+Set the capability again after rebuilding the binary. Launching from your desktop session gives the GUI access to that session's tray and credential store.
+
+**macOS**
 
 ```sh
 ./scripts/build-ui.sh
@@ -42,11 +52,17 @@ sudo ./target/release/ferrumnet-ui
 .\target\release\ferrumnet-ui.exe
 ```
 
-Enter the **server address**, **network name**, and **network password**, then select **Connect**. A hostname such as `coord.example.com` uses HTTPS automatically. The client creates a device identity, joins the network, receives an IPv4 address, and starts the tunnel. It reuses that identity when connecting to the same server and network again. The password is never written to the profile.
+Enter the **server address**, **network name**, and **network password**, then select **Connect**. A hostname such as `coord.example.com` uses HTTPS automatically. The client creates a device identity, joins the network, receives an IPv4 address, and starts the tunnel. It reuses that identity when connecting to the same server and network again. Client profiles contain device credentials. The desktop app can save the room password in the operating system credential store.
 
 To start a new room, select **Create a network**, fill in the same three fields with the new name and password, and select **Create and connect**. Open **Server creation token** if the coordinator requires a token for the new device. The client enrolls your device as the owner and opens the tunnel as soon as the room is ready.
 
 The peer list displays reachable addresses and the direct UDP or DERP path. **Disconnect** releases the tunnel and its routes. Launch with `--config <path>` to open the advanced workspace for existing TOML profiles, room management, and invitation codes.
+
+### Saved networks and the system tray
+
+Leave **Remember network and password** selected when you connect. After the first successful connection, **Saved networks** offers a **Connect** button for that room. **Forget** removes the shortcut and its saved password. The network name and server address are stored in `ferrumnet/saved-networks.toml` in the user's configuration directory. Passwords are stored in Windows Credential Manager, macOS Keychain, or a Linux Secret Service provider such as GNOME Keyring or KWallet. On Linux, run the app in a desktop session with access to that service to save passwords.
+
+Closing the window or choosing **Minimize to tray** hides the window while keeping the tunnel running. Open the FerrumNet tray menu to show the window, disconnect the tunnel, or quit the process. On Linux the desktop needs a StatusNotifierItem/AppIndicator host, such as the KDE Plasma system tray or the AppIndicator extension for GNOME. If a tray cannot be registered, the window closes normally.
 
 ## Quick start
 
@@ -148,6 +164,8 @@ New room memberships take effect immediately on the server and reach running cli
 ```
 
 Each device keeps its address when joining or leaving rooms. Devices can join multiple rooms with the same configuration. A peer appears in a client's network map only when they share at least one room. Room names are case-sensitive and can contain up to 64 bytes. The coordinator supports up to 256 named rooms.
+
+When a device reports a usable MAC address, the coordinator creates a permanent reservation for its room and saved device identity. Leaving and rejoining that room keeps its IP, including across coordinator restarts. Other rooms have their own reservations. FerrumNet sends a room-scoped identifier derived from the MAC address. The original profile's keys authenticate the reservation. Keep a backup of the profile if you need to reinstall the client or move the configuration directory. If no usable MAC address is available, the saved profile still retains its assigned IP. Keep the coordinator's room state file to retain reservations.
 
 Existing `[[members]]` entries continue to work in the reserved `default` room, and those devices can join named rooms. The original `ferrumnet init --address …` workflow remains available for manual enrollment. Administrators can remove manual members in `server.toml` and restart the coordinator. Keep the room state file when upgrading or restarting the server so that automatic enrollments and their IP addresses persist.
 

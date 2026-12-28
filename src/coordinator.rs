@@ -392,10 +392,20 @@ token = "{}"
         device: u8,
         operation: crate::protocol::RoomOperation,
     ) -> Response {
+        room_request_with_mac(app, device, operation, None).await
+    }
+
+    async fn room_request_with_mac(
+        app: &Router,
+        device: u8,
+        operation: RoomOperation,
+        room_mac: Option<Value32>,
+    ) -> Response {
         let body = serde_json::to_string(&RoomRequest {
             key: Value32([device; 32]),
             derp_key: Value32([device + 32; 32]),
             name: Some(format!("device-{device}")),
+            room_mac,
             operation,
         })
         .unwrap();
@@ -519,6 +529,49 @@ token = "{}"
         );
         let created = room_reply(&app, NEWCOMER, create("public", Some(PASSWORD), None)).await;
         assert_eq!(created.rooms, ["public"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hardware_reservation_survives_leave_and_restart_and_is_room_scoped() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let config = || {
+            let mut config = test_config(false);
+            config.rooms_file = Some(temp.path().join("rooms.toml"));
+            config.allow_public_room_creation = true;
+            config
+        };
+        let app = test_server(config());
+        const OWNER: u8 = 20;
+        const MEMBER: u8 = 21;
+        const OTHER: u8 = 22;
+        let mac = Some(Value32([33; 32]));
+        let create = |room: &str| RoomOperation::Create {
+            room: room.into(),
+            password: Some("example room password".into()),
+            creation_token: None,
+        };
+        let join = |room: &str| RoomOperation::JoinPassword {
+            room: room.into(),
+            password: "example room password".into(),
+        };
+        room_reply(&app, OWNER, create("lan")).await;
+        room_reply(&app, OWNER, create("games")).await;
+        let first = room_request_with_mac(&app, MEMBER, join("lan"), mac).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let before = peer_addresses(&app, MEMBER).await.0;
+        room_reply(&app, MEMBER, RoomOperation::Leave { room: "lan".into() }).await;
+        drop(app);
+
+        let app = test_server(config());
+        let collision = room_request_with_mac(&app, OTHER, join("lan"), mac).await;
+        assert_eq!(collision.status(), StatusCode::CONFLICT);
+        let recovered = room_request_with_mac(&app, MEMBER, join("lan"), mac).await;
+        assert_eq!(recovered.status(), StatusCode::OK);
+        assert_eq!(peer_addresses(&app, MEMBER).await.0, before);
+        let separate = room_request_with_mac(&app, OTHER, join("games"), mac).await;
+        assert_eq!(separate.status(), StatusCode::OK);
+        assert_ne!(peer_addresses(&app, OTHER).await.0, before);
         Ok(())
     }
 

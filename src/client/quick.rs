@@ -86,7 +86,8 @@ async fn enroll(server: &str, network: &str, operation: RoomOperation) -> Result
     Ok(client)
 }
 
-fn server_url(input: &str) -> Result<Url> {
+/// Normalize a desktop or CLI server address to a coordinator origin.
+pub fn server_url(input: &str) -> Result<Url> {
     let input = input.trim();
     ensure!(!input.is_empty(), "enter the server address");
     let origin = if input.contains("://") {

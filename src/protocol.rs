@@ -81,6 +81,8 @@ pub struct RoomRequest {
     pub key: Value32,
     pub derp_key: Value32,
     pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_mac: Option<Value32>,
     pub operation: RoomOperation,
 }
 
