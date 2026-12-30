@@ -1,22 +1,80 @@
 name: Build and test
 
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   test:
+    name: Build and test (${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            extension: tar.gz
+          - os: macos-15
+            target: aarch64-apple-darwin
+            extension: tar.gz
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            extension: tar.gz
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            extension: zip
     runs-on: ${{ matrix.os }}
+    env:
+      BUILD_TARGET: ${{ matrix.target }}
+      BUNDLE: ferrumnet-${{ matrix.target }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal --component rustfmt
-      - run: cargo +stable fmt --all -- --check
-      - run: cargo +stable test --locked --all-targets --features ui
-      - run: cargo +stable build --locked --bins --features ui
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt --target ${{ matrix.target }}
+
+      - name: Check formatting
+        run: cargo +stable fmt --all -- --check
+
+      - name: Test
+        run: cargo +stable test --locked --all-targets --features ui --target ${{ matrix.target }}
+
+      - name: Build release binaries
+        run: cargo +stable build --locked --release --bins --features ui --target ${{ matrix.target }}
+
+      - name: Package Linux and macOS binaries
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          release="target/$BUILD_TARGET/release"
+          bundle="dist/$BUNDLE"
+          mkdir -p "$bundle"
+          install -m 755 "$release/ferrumnet" "$release/ferrumnet-server" "$release/ferrumnet-ui" "$bundle/"
+          cp LICENSE README.md server.example.toml "$bundle/"
+          tar -czf "dist/$BUNDLE.tar.gz" -C dist "$BUNDLE"
+
+      - name: Package Windows binaries
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $release = Join-Path 'target' "$env:BUILD_TARGET/release"
+          $bundle = Join-Path 'dist' $env:BUNDLE
+          New-Item -ItemType Directory -Force $bundle | Out-Null
+          foreach ($binary in @('ferrumnet.exe', 'ferrumnet-server.exe', 'ferrumnet-ui.exe')) {
+            Copy-Item -LiteralPath (Join-Path $release $binary) -Destination $bundle
+          }
+          Copy-Item -LiteralPath 'LICENSE', 'README.md', 'server.example.toml' -Destination $bundle
+          Compress-Archive -LiteralPath $bundle -DestinationPath "$bundle.zip"
+
+      - name: Upload build
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/${{ env.BUNDLE }}.${{ matrix.extension }}
+          archive: false
+          if-no-files-found: error

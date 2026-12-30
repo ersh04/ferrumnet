@@ -52,6 +52,15 @@ struct Args {
 
 fn main() -> eframe::Result {
     let args = Args::parse();
+    #[cfg(windows)]
+    match ferrumnet::windows_elevation::restart_if_needed() {
+        Ok(Some(code)) => std::process::exit(code),
+        Ok(None) => {}
+        Err(error) => {
+            ferrumnet::windows_elevation::show_startup_error(&error);
+            return Err(eframe::Error::AppCreation(error.into()));
+        }
+    }
     let runtime = Runtime::new().map_err(|error| eframe::Error::AppCreation(error.into()))?;
     const ICON_SIZE: u32 = 128;
     let icon = std::sync::Arc::new(egui::IconData {

@@ -63,7 +63,14 @@ struct Enrollment {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    match Args::parse().command {
+    let command = Args::parse().command;
+    #[cfg(windows)]
+    if matches!(command, Command::Connect { .. } | Command::Up { .. })
+        && let Some(code) = ferrumnet::windows_elevation::restart_if_needed()?
+    {
+        std::process::exit(code);
+    }
+    match command {
         Command::Init {
             coordinator,
             name,

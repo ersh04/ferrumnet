@@ -8,6 +8,15 @@ FerrumNet is an open-source IPv4 virtual network for games, local services, and 
 
 ## Build
 
+Download prebuilt binaries from **Artifacts** at the bottom of a successful
+[Build and test workflow run](https://github.com/ersh04/ferrumnet/actions/workflows/ci.yml).
+GitHub Actions builds for Linux x64, Windows x64, and both Apple silicon and
+Intel Macs. Each archive contains the CLI client, the coordinator, the desktop
+client, and the example coordinator configuration. The workflow runs on pushes
+and pull requests and can also be started manually.
+
+### Build from source
+
 You need Rust 1.94.1 or later and a system C/C++ toolchain. On Windows, use the MSVC Rust toolchain and install the Desktop development with C++ workload in Visual Studio Build Tools. On macOS, install the Xcode Command Line Tools.
 
 **Linux and macOS**
@@ -49,12 +58,14 @@ Set the capability again after rebuilding the binary. Launching from your deskto
 sudo ./target/release/ferrumnet-ui
 ```
 
-**Windows (PowerShell as Administrator)**
+**Windows (PowerShell)**
 
 ```powershell
 .\scripts\build-ui.ps1
 .\target\release\ferrumnet-ui.exe
 ```
+
+On Windows, the app requests administrator privileges through UAC when it starts.
 
 Enter the **server address**, **network name**, and **network password**, then select **Connect**. A hostname such as `coord.example.com` uses HTTPS automatically. The client creates a device identity, joins the network, receives an IPv4 address, and starts the tunnel. It reuses that identity when connecting to the same server and network again. Client profiles contain device credentials. The desktop app can save the room password in the operating system credential store.
 
@@ -169,7 +180,7 @@ New room memberships take effect immediately on the server and reach running cli
 
 Each device keeps its address when joining or leaving rooms. Devices can join multiple rooms with the same configuration. A peer appears in a client's network map only when they share at least one room. Room names are case-sensitive and can contain up to 64 bytes. The coordinator supports up to 256 named rooms.
 
-When a device reports a usable MAC address, the coordinator creates a permanent reservation for its room and saved device identity. Leaving and rejoining that room keeps its IP, including across coordinator restarts. Other rooms have their own reservations. FerrumNet sends a room-scoped identifier derived from the MAC address. The original profile's keys authenticate the reservation. Keep a backup of the profile if you need to reinstall the client or move the configuration directory. If no usable MAC address is available, the saved profile still retains its assigned IP. Keep the coordinator's room state file to retain reservations.
+When a device reports a usable MAC address, the coordinator creates a permanent reservation for its room and saved device identity. Leaving and rejoining that room keeps its IP, including across coordinator restarts. Other rooms have their own reservations. FerrumNet sends a room-scoped identifier derived from the MAC address. The original profile keeps its reserved IP. If another profile has valid room credentials and reports the same MAC, it joins with its own IP. Keep a backup of the original profile if you need to reinstall the client or move the configuration directory. If no usable MAC address is available, the saved profile still retains its assigned IP. Keep the coordinator's room state file to retain reservations.
 
 Existing `[[members]]` entries continue to work in the reserved `default` room, and those devices can join named rooms. The original `ferrumnet init --address …` workflow remains available for manual enrollment. Administrators can remove manual members in `server.toml` and restart the coordinator. Keep the room state file when upgrading or restarting the server so that automatic enrollments and their IP addresses persist.
 
@@ -183,13 +194,13 @@ sudo ./target/release/ferrumnet connect coord.example.com game-night
 
 On Linux, the client requires `/dev/net/tun`. On macOS, it creates a system `utun` interface.
 
-On Windows, the x64 MSVC build includes the Wintun driver. Open PowerShell as an administrator.
+On Windows, the x64 MSVC build includes the Wintun driver. The `connect` and `up` commands request administrator privileges through UAC when needed. The elevated client runs in a separate console.
 
 ```powershell
 .\target\release\ferrumnet.exe connect coord.example.com game-night
 ```
 
-To use an existing profile, for example the room owner's profile, run `sudo ./target/release/ferrumnet up --config config/alice.toml`. On Windows, run `.\target\release\ferrumnet.exe up --config config\alice.toml` from the elevated PowerShell window.
+To use an existing profile, for example the room owner's profile, run `sudo ./target/release/ferrumnet up --config config/alice.toml`. On Windows, run `.\target\release\ferrumnet.exe up --config config\alice.toml` from PowerShell.
 
 From Alice's computer, check connectivity to Bob using the IPv4 address shown for Bob in the peer list or the client logs.
 
@@ -218,7 +229,7 @@ sudo ./target/release/ferrumnet up --config config/alice.toml --encryption xchac
 In FerrumNet Desktop, set the **Encryption** slider before connecting. You
 can also preselect the mode with `ferrumnet-ui --encryption xchacha20-poly1305`.
 Saved networks remember their selected mode. On Windows, use the corresponding
-`.exe` binaries and start the client from an Administrator PowerShell.
+`.exe` binaries and approve the UAC prompt if it appears.
 
 Use `--encryption wireguard` or omit the flag to select WireGuard. A client
 with a different mode is rejected before the tunnel opens. To switch a

@@ -4,6 +4,8 @@ pub mod client;
 pub mod config;
 pub mod coordinator;
 pub mod protocol;
+#[cfg(any(windows, test))]
+pub mod windows_elevation;
 
 use std::io::IsTerminal;
 

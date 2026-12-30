@@ -671,7 +671,7 @@ token = "{}"
         const OWNER: u8 = 20;
         const MEMBER: u8 = 21;
         const OTHER: u8 = 22;
-        let mac = Some(Value32([33; 32]));
+        let mac = Value32([33; 32]);
         let create = |room: &str| RoomOperation::Create {
             room: room.into(),
             password: Some("example room password".into()),
@@ -683,21 +683,35 @@ token = "{}"
         };
         room_reply(&app, OWNER, create("lan")).await;
         room_reply(&app, OWNER, create("games")).await;
-        let first = room_request_with_mac(&app, MEMBER, join("lan"), mac).await;
+        let first = room_request_with_mac(&app, MEMBER, join("lan"), Some(mac)).await;
         assert_eq!(first.status(), StatusCode::OK);
         let before = peer_addresses(&app, MEMBER).await.0;
         room_reply(&app, MEMBER, RoomOperation::Leave { room: "lan".into() }).await;
         drop(app);
 
         let app = test_server(config());
-        let collision = room_request_with_mac(&app, OTHER, join("lan"), mac).await;
-        assert_eq!(collision.status(), StatusCode::CONFLICT);
-        let recovered = room_request_with_mac(&app, MEMBER, join("lan"), mac).await;
+        let collision = room_request_with_mac(&app, OTHER, join("lan"), Some(mac)).await;
+        assert_eq!(collision.status(), StatusCode::OK);
+        let replacement = peer_addresses(&app, OTHER).await.0;
+        assert_ne!(replacement, before);
+        let separate = room_request_with_mac(&app, OTHER, join("games"), Some(mac)).await;
+        assert_eq!(separate.status(), StatusCode::OK);
+        assert_eq!(peer_addresses(&app, OTHER).await.0, replacement);
+        drop(app);
+
+        let snapshot: toml::Value = crate::config::read(&temp.path().join("rooms.toml"))?;
+        let reservations = &snapshot["rooms"]["lan"]["hardware_reservations"];
+        assert_eq!(
+            reservations[&mac.to_string()].as_str(),
+            Some(Value32([MEMBER; 32]).to_string().as_str())
+        );
+        let app = test_server(config());
+        let recovered = room_request_with_mac(&app, MEMBER, join("lan"), Some(mac)).await;
         assert_eq!(recovered.status(), StatusCode::OK);
         assert_eq!(peer_addresses(&app, MEMBER).await.0, before);
-        let separate = room_request_with_mac(&app, OTHER, join("games"), mac).await;
-        assert_eq!(separate.status(), StatusCode::OK);
-        assert_ne!(peer_addresses(&app, OTHER).await.0, before);
+        let repeated = room_request_with_mac(&app, OTHER, join("lan"), Some(mac)).await;
+        assert_eq!(repeated.status(), StatusCode::OK);
+        assert_eq!(peer_addresses(&app, OTHER).await.0, replacement);
         Ok(())
     }
 
