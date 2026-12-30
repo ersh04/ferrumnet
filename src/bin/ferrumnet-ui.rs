@@ -8,7 +8,7 @@ use eframe::egui::{self, Color32, FontId, Frame, Margin, RichText, Stroke, TextS
 use ferrumnet::{
     client::{self, PeerPath, SessionStatus, rooms},
     config::{self, ClientConfig},
-    protocol::{RoomOperation, RoomReply, Value32},
+    protocol::{Encryption, RoomOperation, RoomReply, Value32},
 };
 use tokio::{
     runtime::Runtime,
@@ -41,6 +41,13 @@ const ALERT: Color32 = Color32::from_rgb(255, 164, 156);
 struct Args {
     #[arg(long, help = "Open the advanced client workspace with a TOML profile")]
     config: Option<PathBuf>,
+    #[arg(
+        long,
+        value_enum,
+        default_value = "wireguard",
+        help = "Initial peer encryption mode"
+    )]
+    encryption: Encryption,
 }
 
 fn main() -> eframe::Result {
@@ -70,7 +77,12 @@ fn main() -> eframe::Result {
                 egui::ColorImage::from_rgba_unmultiplied([ICON_SIZE as usize; 2], &icon.rgba),
                 egui::TextureOptions::LINEAR,
             );
-            Ok(Box::new(Desktop::new(runtime, args.config, logo)))
+            Ok(Box::new(Desktop::new(
+                runtime,
+                args.config,
+                logo,
+                args.encryption,
+            )))
         }),
     )
 }
@@ -100,6 +112,7 @@ struct Desktop {
     profile: String,
     coordinator: String,
     network: String,
+    encryption: Encryption,
     network_password: String,
     name: String,
     loaded: bool,
@@ -117,7 +130,12 @@ struct Desktop {
 }
 
 impl Desktop {
-    fn new(runtime: Runtime, profile: Option<PathBuf>, logo: egui::TextureHandle) -> Self {
+    fn new(
+        runtime: Runtime,
+        profile: Option<PathBuf>,
+        logo: egui::TextureHandle,
+        encryption: Encryption,
+    ) -> Self {
         let mut desktop = Self {
             runtime,
             logo,
@@ -134,6 +152,7 @@ impl Desktop {
                 .into_owned(),
             coordinator: String::new(),
             network: String::new(),
+            encryption,
             network_password: String::new(),
             name: String::new(),
             loaded: false,
@@ -206,9 +225,15 @@ impl Desktop {
     }
 
     fn connect(&mut self) {
+        let encryption = self.encryption;
         match config::read::<ClientConfig>(&self.path()) {
             Ok(config) => self.start_connection(|status, cancelled| {
-                client::run_session(config, Some(status), cancellation(cancelled))
+                client::run_session_with_encryption(
+                    config,
+                    encryption,
+                    Some(status),
+                    cancellation(cancelled),
+                )
             }),
             Err(error) => self.error(error),
         }
@@ -218,6 +243,7 @@ impl Desktop {
         let server = client::quick::server_url(&self.coordinator)?.to_string();
         let network = self.network.trim().to_owned();
         let creating = self.room_action == RoomAction::Create;
+        let encryption = self.encryption;
         let token = if creating {
             self.creation_token()?
         } else {
@@ -230,26 +256,29 @@ impl Desktop {
                 saved::Network {
                     server: server.clone(),
                     name: network.clone(),
+                    encryption,
                 },
                 password.clone(),
             )
         });
         self.start_connection(|status, cancelled| async move {
             if creating {
-                client::quick::create(
+                client::quick::create_with_encryption(
                     &server,
                     &network,
                     password,
                     token,
+                    encryption,
                     Some(status),
                     cancellation(cancelled),
                 )
                 .await
             } else {
-                client::quick::connect(
+                client::quick::connect_with_encryption(
                     &server,
                     &network,
                     password,
+                    encryption,
                     Some(status),
                     cancellation(cancelled),
                 )
@@ -347,6 +376,7 @@ impl Desktop {
                 Ok(Ok(SavedResult::Connect(network, password))) => {
                     self.coordinator = network.server;
                     self.network = network.name;
+                    self.encryption = network.encryption;
                     self.network_password = password;
                     self.room_action = RoomAction::Join;
                     if let Err(error) = self.quick_connect(false) {
@@ -439,6 +469,25 @@ impl Desktop {
         }
     }
 
+    fn encryption_slider(&mut self, ui: &mut egui::Ui, enabled: bool) {
+        let mut mode = u8::from(self.encryption == Encryption::XChaCha20Poly1305);
+        let label =
+            ui.label(RichText::new(format!("Encryption: {}", self.encryption)).color(MUTED));
+        let slider = egui::Slider::new(&mut mode, 0..=1).show_value(false);
+        if ui
+            .add_enabled(enabled, slider)
+            .labelled_by(label.id)
+            .on_hover_text("Select the encryption mode configured on the coordinator.")
+            .changed()
+        {
+            self.encryption = if mode == 0 {
+                Encryption::WireGuard
+            } else {
+                Encryption::XChaCha20Poly1305
+            };
+        }
+    }
+
     fn profile_panel(&mut self, ui: &mut egui::Ui, status: Option<&SessionStatus>) {
         ui.horizontal(|ui| {
             ui.image((self.logo.id(), egui::Vec2::splat(35.0)));
@@ -447,6 +496,7 @@ impl Desktop {
         ui.add_space(16.0);
         ui.label(RichText::new("Connection").strong());
         self.connection_status(ui, status);
+        self.encryption_slider(ui, self.connection.is_none());
         ui.add_space(6.0);
         if self.connection.is_some() {
             if ui.button("Disconnect").clicked() {
@@ -592,6 +642,7 @@ impl Desktop {
                                     );
                                 });
                             }
+                            self.encryption_slider(ui, !busy && self.saved_task.is_none());
                             ui.checkbox(&mut self.remember, "Remember network and password");
                             password
                         });

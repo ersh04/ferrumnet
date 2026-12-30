@@ -8,7 +8,9 @@ use url::Url;
 
 use crate::{
     config::{self, ClientConfig, validate_name},
-    protocol::{RoomError, RoomOperation, RoomReply, RoomRequest, Value32},
+    protocol::{
+        ENCRYPTION_HEADER, Encryption, RoomError, RoomOperation, RoomReply, RoomRequest, Value32,
+    },
 };
 
 use super::{control::http_client, init_tls};
@@ -46,6 +48,14 @@ pub fn identity(
 
 /// Apply a room operation over the same authenticated HTTPS channel as the tunnel client.
 pub async fn request(client: &ClientConfig, operation: RoomOperation) -> Result<RoomReply> {
+    request_for_encryption(client, operation, None).await
+}
+
+pub(super) async fn request_for_encryption(
+    client: &ClientConfig,
+    operation: RoomOperation,
+    encryption: Option<Encryption>,
+) -> Result<RoomReply> {
     client.validate()?;
     init_tls();
     let request = RoomRequest {
@@ -55,13 +65,14 @@ pub async fn request(client: &ClientConfig, operation: RoomOperation) -> Result<
         room_mac: room_mac(client, &operation),
         operation,
     };
-    let response = http_client()?
+    let mut request = http_client()?
         .post(client.coordinator.join("v1/rooms")?)
         .bearer_auth(client.token.to_string())
-        .json(&request)
-        .send()
-        .await
-        .context("contact coordinator")?;
+        .json(&request);
+    if let Some(encryption) = encryption {
+        request = request.header(ENCRYPTION_HEADER, encryption.to_string());
+    }
+    let response = request.send().await.context("contact coordinator")?;
     let status = response.status();
     if !status.is_success() {
         if let Ok(error) = response.json::<RoomError>().await {

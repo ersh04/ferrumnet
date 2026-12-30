@@ -7,8 +7,10 @@ use std::{net::Ipv4Addr, path::PathBuf};
 use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
 use ferrumnet::{
+    client,
     config::{self, ClientConfig, Member},
     init_logging,
+    protocol::Encryption,
 };
 use serde::Serialize;
 use url::Url;
@@ -39,11 +41,18 @@ enum Command {
         command: cli_rooms::Command,
     },
     /// Join and connect with a server, network name, and password.
-    Connect { server: String, network: String },
+    Connect {
+        server: String,
+        network: String,
+        #[arg(long, value_enum, default_value = "wireguard")]
+        encryption: Encryption,
+    },
     /// Connect to the network and run until interrupted.
     Up {
         #[arg(long, default_value = "client.toml")]
         config: PathBuf,
+        #[arg(long, value_enum, default_value = "wireguard")]
+        encryption: Encryption,
     },
 }
 
@@ -82,21 +91,32 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::Room { command } => command.run().await,
-        Command::Connect { server, network } => {
+        Command::Connect {
+            server,
+            network,
+            encryption,
+        } => {
             init_logging();
             let password = rpassword::prompt_password("Network password: ")?;
-            ferrumnet::client::quick::connect(
+            client::quick::connect_with_encryption(
                 &server,
                 &network,
                 password,
+                encryption,
                 None,
                 ferrumnet::shutdown(),
             )
             .await
         }
-        Command::Up { config } => {
+        Command::Up { config, encryption } => {
             init_logging();
-            ferrumnet::client::run(config::read(&config)?).await
+            client::run_session_with_encryption(
+                config::read(&config)?,
+                encryption,
+                None,
+                ferrumnet::shutdown(),
+            )
+            .await
         }
     }
 }

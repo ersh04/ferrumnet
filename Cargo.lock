@@ -1439,9 +1439,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "argon2",
+ "aws-lc-rs",
  "axum",
  "base64 0.22.1",
  "boringtun",
+ "chacha20poly1305",
  "clap",
  "dirs",
  "eframe",
@@ -1477,6 +1479,7 @@ dependencies = [
  "tun-rs",
  "url",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

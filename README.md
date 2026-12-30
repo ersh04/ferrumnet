@@ -4,7 +4,7 @@
 
 # FerrumNet
 
-FerrumNet is an open-source IPv4 virtual network for games, local services, and connectivity between computers. It includes a coordinator and a command-line client written in Rust. The coordinator enrolls devices from room invitations, assigns IP addresses, and helps members of shared rooms find one another. Clients connect directly over UDP and encrypt traffic with [BoringTun](https://github.com/cloudflare/boringtun). If the direct path becomes unavailable, clients fall back to standard [DERP](https://github.com/tailscale/tailscale/tree/main/derp) and switch back when UDP recovers.
+FerrumNet is an open-source IPv4 virtual network for games, local services, and connectivity between computers. It includes a coordinator and a command-line client written in Rust. The coordinator enrolls devices from room invitations, assigns IP addresses, and helps members of shared rooms find one another. Clients connect directly over UDP and encrypt traffic with WireGuard through [BoringTun](https://github.com/cloudflare/boringtun) by default. A coordinator can also require the FerrumNet XChaCha20-Poly1305 transport. If the direct path becomes unavailable, clients fall back to standard [DERP](https://github.com/tailscale/tailscale/tree/main/derp) and switch back when UDP recovers.
 
 ## Build
 
@@ -199,6 +199,40 @@ ping <bob-ip-address>
 
 For a game, connect to the hosting peer's FerrumNet address on the game's port. For a local service, use the same IP address with the service's port. If the receiving computer blocks inbound connections, allow the relevant port from the FerrumNet subnet in its firewall. Allow ICMP Echo requests if you use `ping` to test connectivity. Press Ctrl+C to stop the client and close the TUN interface.
 
+## Choose a peer encryption mode
+
+WireGuard is the default. Set the same mode on the coordinator and every
+client when switching a network to XChaCha20-Poly1305.
+
+```sh
+./target/release/ferrumnet-server --config config/server.toml --encryption xchacha20-poly1305
+sudo ./target/release/ferrumnet connect coord.example.com game-night --encryption xchacha20-poly1305
+```
+
+With a saved TOML device profile, pass the flag to `up` instead.
+
+```sh
+sudo ./target/release/ferrumnet up --config config/alice.toml --encryption xchacha20-poly1305
+```
+
+In FerrumNet Desktop, set the **Encryption** slider before connecting. You
+can also preselect the mode with `ferrumnet-ui --encryption xchacha20-poly1305`.
+Saved networks remember their selected mode. On Windows, use the corresponding
+`.exe` binaries and start the client from an Administrator PowerShell.
+
+Use `--encryption wireguard` or omit the flag to select WireGuard. A client
+with a different mode is rejected before the tunnel opens. To switch a
+running network, restart the coordinator and reconnect the clients with
+the new mode. Existing rooms and device profiles can be reused.
+
+Both modes support direct UDP and the optional DERP relay. In XChaCha20-Poly1305
+mode, the coordinator distributes session public keys to authorized peers.
+Clients derive directional keys using their device keys and ephemeral
+X25519 keys, then encrypt and authenticate packets with
+[RustCrypto XChaCha20-Poly1305](https://docs.rs/chacha20poly1305/0.10.1/chacha20poly1305/).
+XChaCha20-Poly1305 mode requires FerrumNet clients and changes the peer wire
+format.
+
 ## DERP
 
 DERP runs separately from the coordinator. FerrumNet connects over HTTPS to the standard `derper` server configured by the administrator. Each FerrumNet instance uses one relay address shared by all members.
@@ -273,10 +307,10 @@ Client A  ═ encrypted ═ DERP ═ encrypted ═ Client B
 
 1. The client authenticates over HTTPS and receives its assigned address, the active peers in its rooms, and the DERP policy. The coordinator issues a one-time discovery ticket. The client sends it from the same UDP socket it uses for peer traffic. The coordinator shares the observed UDP endpoint and the client's advertised local addresses with the other peers.
 2. Clients test candidate endpoints with authenticated UDP probes. Each response must come from the endpoint being tested and include the random value from the original probe. Clients keep probing while using the relay so they can return to UDP when it works again.
-3. The client reads IP packets from the TUN interface, selects a peer by destination address, and passes the packets to BoringTun for encryption. An available direct path takes priority. If the client has no verified UDP path and the administrator enabled the relay, DERP forwards the encrypted WireGuard packets.
+3. The client reads IP packets from the TUN interface, selects a peer by destination address, and encrypts the packets with the configured transport. An available direct path takes priority. If the client has no verified UDP path and the administrator enabled the relay, DERP forwards the encrypted peer packets.
 4. After decryption, the client checks that the source IP matches the sending peer's assigned address and that the destination matches the local address before writing the packet to TUN. Each peer can send traffic only from its assigned IP.
 
-The coordinator is trusted to authenticate devices, assign addresses, and associate public keys with devices. Private keys stay on the clients. DERP sees relay connection keys and forwarding metadata. WireGuard encrypts packet contents between the clients.
+The coordinator is trusted to authenticate devices, assign addresses, and associate public keys with devices. Private keys stay on the clients. DERP sees relay connection keys and forwarding metadata. The selected peer transport encrypts packet contents between the clients.
 
 | Module | Responsibility |
 | --- | --- |

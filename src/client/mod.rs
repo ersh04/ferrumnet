@@ -6,6 +6,7 @@ pub mod quick;
 mod relay;
 pub mod rooms;
 mod routing;
+mod xchacha;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -18,8 +19,8 @@ use std::{
 use crate::{
     config::{ClientConfig, valid_endpoint, validate_url},
     protocol::{
-        Datagram, LEASE, MAX_DATAGRAM, MTU, NetworkMap, Probe, Value32, direct_packet,
-        parse_datagram,
+        Datagram, Encryption, LEASE, MAX_DATAGRAM, MTU, NetworkMap, PeerInfo, Probe, Value32,
+        direct_packet, parse_datagram,
     },
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -75,6 +76,15 @@ pub async fn run_session(
     status: Option<watch::Sender<Option<SessionStatus>>>,
     stop: impl Future<Output = Result<()>>,
 ) -> Result<()> {
+    run_session_with_encryption(config, Encryption::default(), status, stop).await
+}
+
+pub async fn run_session_with_encryption(
+    config: ClientConfig,
+    encryption: Encryption,
+    status: Option<watch::Sender<Option<SessionStatus>>>,
+    stop: impl Future<Output = Result<()>>,
+) -> Result<()> {
     config.validate()?;
     init_tls();
     let mut stop = std::pin::pin!(stop);
@@ -87,13 +97,20 @@ pub async fn run_session(
         .await
         .context("bind client UDP socket")?,
     );
+    let xchacha = (encryption == Encryption::XChaCha20Poly1305)
+        .then(|| xchacha::Transport::new(config.private_key))
+        .transpose()?;
+    let xchacha_key = xchacha.as_ref().map(xchacha::Transport::public_key);
     let config = Arc::new(config);
-    let control = Control::new(config.clone(), udp.clone())?;
+    let control = Control::new(config.clone(), udp.clone(), xchacha_key)?;
     let initial = tokio::select! {
         result = &mut stop => return result,
         update = control.sync(None, None) => match update.context("initial synchronization failed before opening TUN")? {
             Update::Map(map) => map,
             Update::Revoked => bail!("client is not enrolled or its token was rejected"),
+            Update::IncompatibleEncryption(required) => {
+                bail!("coordinator requires {required}, but the client selected {encryption}");
+            }
         },
     };
 
@@ -104,20 +121,20 @@ pub async fn run_session(
     let mut known_relay = initial.derp_url.clone();
     let tun = Tunnel::open(&initial, &protected)?;
     let address = tun.map.to_local(local_address);
-    tracing::info!(%address, assigned_address = %local_address, %network, udp = %udp.local_addr()?, "FerrumNet tunnel ready");
+    tracing::info!(%address, assigned_address = %local_address, %network, udp = %udp.local_addr()?, %encryption, "FerrumNet tunnel ready");
 
     let (updates_tx, mut updates) = mpsc::channel(1);
     let (presentation, local_routes) = watch::channel(tun.map.local);
     let sync_task = tokio::spawn(control.run(network, local_routes, updates_tx));
-    let mut plane = DataPlane::new(network, local_address, tun, udp, &config);
+    let mut plane = DataPlane::new(network, local_address, tun, udp, &config, xchacha);
     let session = async {
         plane.apply_map(initial, &protected)?;
         presentation.send_replace(plane.io.tun.map.local);
         plane.publish(status.as_ref(), true);
         let mut probe_timer = time::interval(Duration::from_secs(1));
         probe_timer.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
-        let mut wg_timer = time::interval(Duration::from_millis(250));
-        wg_timer.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+        let mut packet_timer = time::interval(Duration::from_millis(250));
+        packet_timer.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
         let mut udp_frame = [0; MAX_DATAGRAM + 1];
         let mut tun_frame = [0; MTU + 1];
         let mut last_sync = Instant::now();
@@ -141,6 +158,9 @@ pub async fn run_session(
                             plane.publish(status.as_ref(), true);
                         }
                         Update::Revoked => bail!("coordinator revoked this client"),
+                        Update::IncompatibleEncryption(required) => {
+                            bail!("coordinator now requires {required}; reconnect with that mode");
+                        }
                     }
                 }
                 _ = probe_timer.tick() => {
@@ -156,7 +176,7 @@ pub async fn run_session(
                     }
                     plane.probe()?;
                 }
-                _ = wg_timer.tick() => {
+                _ = packet_timer.tick() => {
                     if plane.tick().await? {
                         plane.publish(status.as_ref(), last_sync.elapsed() < LEASE);
                     }
@@ -201,6 +221,7 @@ struct PacketIo {
     tun: Tunnel,
     udp: Arc<UdpSocket>,
     relay: Option<Relay>,
+    xchacha: Option<xchacha::Transport>,
 }
 
 impl DataPlane {
@@ -210,6 +231,7 @@ impl DataPlane {
         tun: Tunnel,
         udp: Arc<UdpSocket>,
         config: &ClientConfig,
+        xchacha: Option<xchacha::Transport>,
     ) -> Self {
         Self {
             io: PacketIo {
@@ -219,6 +241,7 @@ impl DataPlane {
                 tun,
                 udp,
                 relay: None,
+                xchacha,
             },
             peers: HashMap::new(),
             by_ip: HashMap::new(),
@@ -229,7 +252,13 @@ impl DataPlane {
         }
     }
 
-    fn apply_map(&mut self, map: NetworkMap, protected: &[Ipv4Addr]) -> Result<()> {
+    fn apply_map(&mut self, mut map: NetworkMap, protected: &[Ipv4Addr]) -> Result<()> {
+        if let Some(transport) = &mut self.io.xchacha {
+            let epoch = map
+                .xchacha_epoch
+                .context("missing XChaCha20-Poly1305 session epoch")?;
+            transport.update(epoch, &mut map.peers);
+        }
         self.io
             .tun
             .update(map.address, map.peers.iter(), protected)?;
@@ -260,10 +289,13 @@ impl DataPlane {
                 peer.update(info);
             } else {
                 tracing::info!(peer = %info.name, address = %self.io.tun.map.to_local(info.address), assigned_address = %info.address, "peer joined");
-                self.peers
-                    .insert(info.key, Peer::new(info, self.private, self.next_index));
-                // BoringTun reserves the low eight bits for rotating session indexes.
-                self.next_index = (self.next_index + 1) & 0x00ff_ffff;
+                let wireguard = self.io.xchacha.is_none().then(|| {
+                    let index = self.next_index;
+                    // BoringTun reserves the low eight bits for rotating session indexes.
+                    self.next_index = (index + 1) & 0x00ff_ffff;
+                    (self.private, index)
+                });
+                self.peers.insert(info.key, Peer::new(info, wireguard));
             }
         }
         Ok(())
@@ -375,7 +407,11 @@ impl DataPlane {
                         .send_udp(from, &reply.encode(peer.info.discovery_key));
                 }
             }
-            Some(Datagram::WireGuard { from: key, packet }) => {
+            Some(Datagram::Data {
+                encryption,
+                from: key,
+                packet,
+            }) if encryption == self.io.encryption() => {
                 if let Some(peer) = self.peers.get_mut(&key)
                     && peer.path.accepts(now, from)
                 {
@@ -413,8 +449,10 @@ impl DataPlane {
                 changed = true;
             }
             if let Some(route) = route {
-                let result = peer.tunnel.update_timers(&mut buffer);
-                self.io.deliver(&peer.info, route, result).await?;
+                if let Some(tunnel) = &mut peer.tunnel {
+                    let result = tunnel.update_timers(&mut buffer);
+                    self.io.deliver(&peer.info, route, result).await?;
+                }
                 while let Some(packet) = peer.pop(now) {
                     self.io.encapsulate(peer, route, &packet).await?;
                 }
@@ -441,69 +479,87 @@ impl PacketIo {
         }
     }
 
-    async fn encapsulate(&self, peer: &mut Peer, route: Route, packet: &[u8]) -> Result<()> {
-        let mut buffer = [0; MAX_DATAGRAM];
-        self.deliver(
-            &peer.info,
-            route,
-            peer.tunnel.encapsulate(packet, &mut buffer),
-        )
-        .await?;
-        Ok(())
+    fn encryption(&self) -> Encryption {
+        if self.xchacha.is_some() {
+            Encryption::XChaCha20Poly1305
+        } else {
+            Encryption::WireGuard
+        }
     }
 
-    async fn decapsulate(&self, peer: &mut Peer, route: Route, packet: &[u8]) -> Result<()> {
-        let source = match route {
-            Route::Direct(from) => Some((*from.ip()).into()),
-            Route::Derp => None,
-        };
+    async fn encapsulate(&mut self, peer: &mut Peer, route: Route, packet: &[u8]) -> Result<()> {
         let mut buffer = [0; MAX_DATAGRAM];
-        let mut result = peer.tunnel.decapsulate(source, packet, &mut buffer);
-        // BoringTun may release buffered packets after completing a handshake.
-        while self.deliver(&peer.info, route, result).await? {
-            result = peer.tunnel.decapsulate(None, &[], &mut buffer);
+        if let Some(transport) = &mut self.xchacha {
+            if let Some(ciphertext) = transport.seal(peer.info.address, packet, &mut buffer)? {
+                self.send_ciphertext(&peer.info, route, ciphertext);
+            }
+        } else if let Some(tunnel) = &mut peer.tunnel {
+            self.deliver(&peer.info, route, tunnel.encapsulate(packet, &mut buffer))
+                .await?;
         }
         Ok(())
     }
 
-    async fn deliver(
-        &self,
-        peer: &crate::protocol::PeerInfo,
-        route: Route,
-        result: TunnResult<'_>,
-    ) -> Result<bool> {
+    async fn decapsulate(&mut self, peer: &mut Peer, route: Route, packet: &[u8]) -> Result<()> {
+        let mut buffer = [0; MAX_DATAGRAM];
+        if let Some(transport) = &mut self.xchacha {
+            if let Some(plaintext) = transport.open(peer.info.address, packet, &mut buffer) {
+                self.write_to_tun(&peer.info, plaintext).await?;
+            }
+        } else if let Some(tunnel) = &mut peer.tunnel {
+            let source = match route {
+                Route::Direct(from) => Some((*from.ip()).into()),
+                Route::Derp => None,
+            };
+            let mut result = tunnel.decapsulate(source, packet, &mut buffer);
+            // BoringTun may release buffered packets after completing a handshake.
+            while self.deliver(&peer.info, route, result).await? {
+                result = tunnel.decapsulate(None, &[], &mut buffer);
+            }
+        }
+        Ok(())
+    }
+
+    fn send_ciphertext(&self, peer: &PeerInfo, route: Route, packet: &[u8]) {
+        match route {
+            Route::Direct(endpoint) => self.send_udp(
+                endpoint,
+                &direct_packet(self.encryption(), self.local_key, packet),
+            ),
+            Route::Derp => {
+                if let Some(relay) = &self.relay {
+                    relay.send(peer.derp_key, packet);
+                }
+            }
+        }
+    }
+
+    async fn write_to_tun(&self, peer: &PeerInfo, packet: &mut [u8]) -> Result<()> {
+        if addresses(packet) == Some((peer.address, self.local_address)) {
+            let map = self.tun.map;
+            rewrite(
+                packet,
+                map.to_local(peer.address),
+                map.to_local(self.local_address),
+            );
+            let written = self
+                .tun
+                .device
+                .send(packet)
+                .await
+                .context("write IP packet to TUN")?;
+            ensure!(written == packet.len(), "short TUN packet write");
+        }
+        Ok(())
+    }
+
+    async fn deliver(&self, peer: &PeerInfo, route: Route, result: TunnResult<'_>) -> Result<bool> {
         match result {
             TunnResult::WriteToNetwork(packet) => {
-                match route {
-                    Route::Direct(endpoint) => {
-                        self.send_udp(endpoint, &direct_packet(self.local_key, packet))
-                    }
-                    Route::Derp => {
-                        if let Some(relay) = &self.relay {
-                            relay.send(peer.derp_key, packet);
-                        }
-                    }
-                }
+                self.send_ciphertext(peer, route, packet);
                 return Ok(true);
             }
-            TunnResult::WriteToTunnelV4(packet, _) => {
-                // A valid WireGuard peer may only inject its own assigned source address.
-                if addresses(packet) == Some((peer.address, self.local_address)) {
-                    let map = self.tun.map;
-                    rewrite(
-                        packet,
-                        map.to_local(peer.address),
-                        map.to_local(self.local_address),
-                    );
-                    let written = self
-                        .tun
-                        .device
-                        .send(packet)
-                        .await
-                        .context("write IP packet to TUN")?;
-                    ensure!(written == packet.len(), "short TUN packet write");
-                }
-            }
+            TunnResult::WriteToTunnelV4(packet, _) => self.write_to_tun(peer, packet).await?,
             TunnResult::Err(error) => tracing::trace!(?error, "BoringTun dropped a packet"),
             TunnResult::Done | TunnResult::WriteToTunnelV6(..) => {}
         }
