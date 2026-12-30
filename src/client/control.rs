@@ -8,7 +8,9 @@ use std::{
 
 use crate::{
     config::{ClientConfig, valid_endpoint},
-    protocol::{MAX_CANDIDATES, NetworkMap, SYNC_INTERVAL, SyncRequest, observation},
+    protocol::{
+        Encryption, MAX_CANDIDATES, NetworkMap, SYNC_INTERVAL, SyncRequest, Value32, observation,
+    },
 };
 use anyhow::{Context, Result, ensure};
 use ipnet::Ipv4Net;
@@ -22,20 +24,27 @@ use tokio::{
 pub enum Update {
     Map(NetworkMap),
     Revoked,
+    IncompatibleEncryption(Encryption),
 }
 
 pub struct Control {
     http: Client,
     config: Arc<ClientConfig>,
     udp: Arc<UdpSocket>,
+    xchacha_key: Option<Value32>,
 }
 
 impl Control {
-    pub fn new(config: Arc<ClientConfig>, udp: Arc<UdpSocket>) -> Result<Self> {
+    pub fn new(
+        config: Arc<ClientConfig>,
+        udp: Arc<UdpSocket>,
+        xchacha_key: Option<Value32>,
+    ) -> Result<Self> {
         Ok(Self {
             http: http_client()?,
             config,
             udp,
+            xchacha_key,
         })
     }
 
@@ -47,6 +56,7 @@ impl Control {
         let request = SyncRequest {
             key: self.config.key(),
             candidates: self.candidates(network, presentation)?,
+            xchacha_key: self.xchacha_key,
         };
         let response = self
             .http
@@ -59,17 +69,29 @@ impl Control {
         if response.status() == StatusCode::UNAUTHORIZED {
             return Ok(Update::Revoked);
         }
+        if response.status() == StatusCode::CONFLICT {
+            let required = response
+                .json()
+                .await
+                .context("decode required encryption mode")?;
+            return Ok(Update::IncompatibleEncryption(required));
+        }
         let map: NetworkMap = response
-            .error_for_status()?
+            .error_for_status()
+            .context("coordinator rejected synchronization for the selected encryption mode")?
             .json()
             .await
             .context("decode network map")?;
+        if self.xchacha_key.is_some() != (map.encryption == Encryption::XChaCha20Poly1305) {
+            return Ok(Update::IncompatibleEncryption(map.encryption));
+        }
         ensure!(
             (16..=30).contains(&map.network.prefix_len())
                 && map.network.contains(&map.address)
                 && map.address != map.network.network()
                 && map.address != map.network.broadcast()
                 && map.rendezvous_port != 0
+                && map.xchacha_epoch.is_some() == self.xchacha_key.is_some()
                 && map.peers.iter().all(|peer| {
                     map.network.contains(&peer.address)
                         && peer.address != map.address

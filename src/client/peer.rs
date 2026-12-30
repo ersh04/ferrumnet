@@ -1,4 +1,4 @@
-//! Per-peer path selection and BoringTun state.
+//! Per-peer path selection and WireGuard state.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -26,22 +26,24 @@ pub enum Route {
 
 pub struct Peer {
     pub info: PeerInfo,
-    pub tunnel: Tunn,
+    pub tunnel: Option<Tunn>,
     pub path: Path,
     pub last_route: Option<Route>,
     queued: VecDeque<(Instant, Vec<u8>)>,
 }
 
 impl Peer {
-    pub fn new(info: PeerInfo, private: Value32, index: u32) -> Self {
-        let tunnel = Tunn::new(
-            StaticSecret::from(private.0),
-            PublicKey::from(info.key.0),
-            None,
-            None,
-            index,
-            None,
-        );
+    pub fn new(info: PeerInfo, wireguard: Option<(Value32, u32)>) -> Self {
+        let tunnel = wireguard.map(|(private, index)| {
+            Tunn::new(
+                StaticSecret::from(private.0),
+                PublicKey::from(info.key.0),
+                None,
+                None,
+                index,
+                None,
+            )
+        });
         Self {
             info,
             tunnel,
@@ -52,7 +54,9 @@ impl Peer {
     }
 
     pub fn update(&mut self, info: PeerInfo) {
-        if self.info.discovery_key != info.discovery_key {
+        if self.info.discovery_key != info.discovery_key
+            || self.info.xchacha_session != info.xchacha_session
+        {
             self.path = Path::new(Instant::now());
         }
         self.info = info;
@@ -218,6 +222,7 @@ mod tests {
             derp_key: Value32([3; 32]),
             candidates: vec![endpoint],
             discovery_key: Value32([4; 32]),
+            xchacha_session: None,
         };
 
         let mut path = Path::new(start);

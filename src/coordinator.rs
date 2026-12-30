@@ -24,12 +24,14 @@ use tokio::net::{TcpListener, UdpSocket};
 use crate::{
     config::{ServerConfig, valid_endpoint},
     protocol::{
-        LEASE, MAX_CANDIDATES, NetworkMap, OBSERVE_LEN, PeerInfo, RoomError, RoomOperation,
-        RoomRequest, SyncRequest, Value32, discovery_key, observation_ticket,
+        ENCRYPTION_HEADER, Encryption, LEASE, MAX_CANDIDATES, NetworkMap, OBSERVE_LEN, PeerInfo,
+        RoomError, RoomOperation, RoomRequest, SessionKey, SyncRequest, Value32, discovery_key,
+        observation_ticket,
     },
 };
 
 struct Presence {
+    xchacha_session: Option<SessionKey>,
     last_sync: Instant,
     ticket: Option<Value32>,
     candidates: Vec<SocketAddrV4>,
@@ -44,6 +46,7 @@ struct Registry {
 
 struct Coordinator {
     config: ServerConfig,
+    encryption: Encryption,
     directory: rooms::Directory,
     registry: Mutex<Registry>,
     discovery_master: Value32,
@@ -52,6 +55,10 @@ struct Coordinator {
 
 /// The HTTP service and the observation socket have independent lifetimes until shutdown.
 pub async fn serve(config: ServerConfig) -> Result<()> {
+    serve_with_encryption(config, Encryption::default()).await
+}
+
+pub async fn serve_with_encryption(config: ServerConfig, encryption: Encryption) -> Result<()> {
     config.validate()?;
     let directory = rooms::Directory::open(&config)?;
     let tcp = TcpListener::bind(config.listen)
@@ -65,6 +72,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
             .rendezvous_public_port
             .unwrap_or(udp.local_addr()?.port()),
         config,
+        encryption,
         directory,
         registry: Mutex::default(),
         discovery_master: Value32::random()?,
@@ -73,7 +81,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
     tracing::info!(
         http = %tcp.local_addr()?, udp = %udp.local_addr()?,
         network = %state.config.network, derp = state.config.derp_url.is_some(),
-        rooms = state.config.rooms_file.is_some(),
+        rooms = state.config.rooms_file.is_some(), encryption = %state.encryption,
         "coordinator ready"
     );
 
@@ -119,6 +127,15 @@ async fn sync(
         return Err(StatusCode::BAD_REQUEST);
     }
 
+    if request.xchacha_key.is_some() != (state.encryption == Encryption::XChaCha20Poly1305) {
+        return Ok((
+            StatusCode::CONFLICT,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(state.encryption),
+        )
+            .into_response());
+    }
+
     let new_ticket = Value32::random().map_err(|error| {
         tracing::error!(%error, "could not issue discovery ticket");
         StatusCode::INTERNAL_SERVER_ERROR
@@ -126,11 +143,25 @@ async fn sync(
     let now = Instant::now();
     let mut registry = state.registry.lock().expect("registry lock poisoned");
     let entry = registry.members.entry(request.key).or_insert(Presence {
+        xchacha_session: None,
         candidates: Vec::new(),
         observed: None,
         ticket: None,
         last_sync: now,
     });
+    if let Some(public) = request.xchacha_key
+        && entry
+            .xchacha_session
+            .is_none_or(|session| session.public != public)
+    {
+        let epoch = Value32::random().map_err(|error| {
+            tracing::error!(%error, "could not issue XChaCha20-Poly1305 session epoch");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+        entry.xchacha_session = Some(SessionKey { public, epoch });
+        entry.observed = None;
+    }
+    let xchacha_epoch = entry.xchacha_session.map(|session| session.epoch);
     entry.last_sync = now;
     entry.candidates = request
         .candidates
@@ -169,6 +200,7 @@ async fn sync(
                 derp_key: peer.derp_key,
                 candidates,
                 discovery_key: discovery_key(state.discovery_master, request.key, peer.key),
+                xchacha_session: entry.xchacha_session,
             })
         })
         .collect();
@@ -178,6 +210,8 @@ async fn sync(
         rendezvous_port: state.public_udp_port,
         ticket: new_ticket,
         derp_url: state.config.derp_url.clone(),
+        encryption: state.encryption,
+        xchacha_epoch,
         peers,
     };
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(map)).into_response())
@@ -201,6 +235,20 @@ async fn room_operation(
             StatusCode::UNAUTHORIZED,
             "missing or invalid device credentials",
         )),
+        Some(_)
+            if headers
+                .get(ENCRYPTION_HEADER)
+                .is_some_and(|mode| mode != state.encryption.to_string().as_str()) =>
+        {
+            return (
+                StatusCode::CONFLICT,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(RoomError {
+                    message: format!("coordinator requires {} encryption", state.encryption),
+                }),
+            )
+                .into_response();
+        }
         Some(token)
             if matches!(
                 &request.operation,
@@ -328,10 +376,15 @@ token = "{}"
     }
 
     fn test_server(config: ServerConfig) -> Router {
+        test_server_with_encryption(config, Encryption::WireGuard)
+    }
+
+    fn test_server_with_encryption(config: ServerConfig, encryption: Encryption) -> Router {
         config.validate().expect("valid configuration");
         let directory = rooms::Directory::open(&config).expect("open directory");
         routes(Arc::new(Coordinator {
             config,
+            encryption,
             directory,
             registry: Mutex::default(),
             discovery_master: Value32([4; 32]),
@@ -340,9 +393,19 @@ token = "{}"
     }
 
     async fn sync_request(app: Router, key: Value32, token: Value32) -> Response {
+        sync_request_with_key(app, key, token, None).await
+    }
+
+    async fn sync_request_with_key(
+        app: Router,
+        key: Value32,
+        token: Value32,
+        xchacha_key: Option<Value32>,
+    ) -> Response {
         let body = serde_json::to_string(&SyncRequest {
             key,
             candidates: vec![],
+            xchacha_key,
         })
         .unwrap();
         app.oneshot(
@@ -354,6 +417,69 @@ token = "{}"
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn sync_enforces_encryption_and_publishes_xchacha_sessions() {
+        let mut config = test_config(false);
+        config.members.push(crate::config::Member {
+            name: "bob".into(),
+            address: "172.30.240.3".parse().unwrap(),
+            key: Value32([5; 32]),
+            derp_key: Value32([6; 32]),
+            token: Value32([7; 32]),
+        });
+        let app = test_server_with_encryption(config, Encryption::XChaCha20Poly1305);
+        let alice = Value32([1; 32]);
+        let alice_token = Value32([3; 32]);
+        let bob = Value32([5; 32]);
+        let bob_token = Value32([7; 32]);
+        let alice_public = Value32([8; 32]);
+        let bob_public = Value32([9; 32]);
+
+        let wrong_mode = sync_request(app.clone(), alice, alice_token).await;
+        assert_eq!(wrong_mode.status(), StatusCode::CONFLICT);
+        let body = to_bytes(wrong_mode.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Encryption>(&body).unwrap(),
+            Encryption::XChaCha20Poly1305
+        );
+
+        let synchronize = |key, token, public| {
+            let app = app.clone();
+            async move {
+                let response = sync_request_with_key(app, key, token, Some(public)).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = to_bytes(response.into_body(), 4096).await.unwrap();
+                serde_json::from_slice::<NetworkMap>(&body).unwrap()
+            }
+        };
+        let initial = synchronize(alice, alice_token, alice_public).await;
+        assert!(initial.peers.is_empty());
+        assert!(initial.xchacha_epoch.is_some());
+
+        let bob_map = synchronize(bob, bob_token, bob_public).await;
+        let session = bob_map.peers[0].xchacha_session.unwrap();
+        assert!(session.public == alice_public);
+        assert!(Some(session.epoch) == initial.xchacha_epoch);
+        let repeated = synchronize(alice, alice_token, alice_public).await;
+        assert!(repeated.xchacha_epoch == initial.xchacha_epoch);
+
+        let next = synchronize(alice, alice_token, Value32([10; 32])).await;
+        assert!(next.xchacha_epoch != initial.xchacha_epoch);
+        let returned = synchronize(alice, alice_token, alice_public).await;
+        assert!(returned.xchacha_epoch != initial.xchacha_epoch);
+        assert!(returned.xchacha_epoch != next.xchacha_epoch);
+
+        let wireguard = test_server(test_config(false));
+        let conflict =
+            sync_request_with_key(wireguard, alice, alice_token, Some(alice_public)).await;
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        let body = to_bytes(conflict.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Encryption>(&body).unwrap(),
+            Encryption::WireGuard
+        );
     }
 
     #[tokio::test]
@@ -545,7 +671,7 @@ token = "{}"
         const OWNER: u8 = 20;
         const MEMBER: u8 = 21;
         const OTHER: u8 = 22;
-        let mac = Some(Value32([33; 32]));
+        let mac = Value32([33; 32]);
         let create = |room: &str| RoomOperation::Create {
             room: room.into(),
             password: Some("example room password".into()),
@@ -557,21 +683,35 @@ token = "{}"
         };
         room_reply(&app, OWNER, create("lan")).await;
         room_reply(&app, OWNER, create("games")).await;
-        let first = room_request_with_mac(&app, MEMBER, join("lan"), mac).await;
+        let first = room_request_with_mac(&app, MEMBER, join("lan"), Some(mac)).await;
         assert_eq!(first.status(), StatusCode::OK);
         let before = peer_addresses(&app, MEMBER).await.0;
         room_reply(&app, MEMBER, RoomOperation::Leave { room: "lan".into() }).await;
         drop(app);
 
         let app = test_server(config());
-        let collision = room_request_with_mac(&app, OTHER, join("lan"), mac).await;
-        assert_eq!(collision.status(), StatusCode::CONFLICT);
-        let recovered = room_request_with_mac(&app, MEMBER, join("lan"), mac).await;
+        let collision = room_request_with_mac(&app, OTHER, join("lan"), Some(mac)).await;
+        assert_eq!(collision.status(), StatusCode::OK);
+        let replacement = peer_addresses(&app, OTHER).await.0;
+        assert_ne!(replacement, before);
+        let separate = room_request_with_mac(&app, OTHER, join("games"), Some(mac)).await;
+        assert_eq!(separate.status(), StatusCode::OK);
+        assert_eq!(peer_addresses(&app, OTHER).await.0, replacement);
+        drop(app);
+
+        let snapshot: toml::Value = crate::config::read(&temp.path().join("rooms.toml"))?;
+        let reservations = &snapshot["rooms"]["lan"]["hardware_reservations"];
+        assert_eq!(
+            reservations[&mac.to_string()].as_str(),
+            Some(Value32([MEMBER; 32]).to_string().as_str())
+        );
+        let app = test_server(config());
+        let recovered = room_request_with_mac(&app, MEMBER, join("lan"), Some(mac)).await;
         assert_eq!(recovered.status(), StatusCode::OK);
         assert_eq!(peer_addresses(&app, MEMBER).await.0, before);
-        let separate = room_request_with_mac(&app, OTHER, join("games"), mac).await;
-        assert_eq!(separate.status(), StatusCode::OK);
-        assert_ne!(peer_addresses(&app, OTHER).await.0, before);
+        let repeated = room_request_with_mac(&app, OTHER, join("lan"), Some(mac)).await;
+        assert_eq!(repeated.status(), StatusCode::OK);
+        assert_eq!(peer_addresses(&app, OTHER).await.0, replacement);
         Ok(())
     }
 

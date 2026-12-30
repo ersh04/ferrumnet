@@ -12,10 +12,10 @@ use url::Url;
 
 use crate::{
     config::{self, ClientConfig, validate_name},
-    protocol::{RoomOperation, Value32},
+    protocol::{Encryption, RoomOperation, Value32},
 };
 
-use super::{SessionStatus, rooms, run_session};
+use super::{SessionStatus, rooms, run_session_with_encryption};
 
 /// Enter a network using a cached device identity and then open its tunnel.
 pub async fn connect(
@@ -25,12 +25,31 @@ pub async fn connect(
     status: Option<watch::Sender<Option<SessionStatus>>>,
     stop: impl Future<Output = Result<()>>,
 ) -> Result<()> {
+    connect_with_encryption(
+        server,
+        network,
+        password,
+        Encryption::default(),
+        status,
+        stop,
+    )
+    .await
+}
+
+pub async fn connect_with_encryption(
+    server: &str,
+    network: &str,
+    password: String,
+    encryption: Encryption,
+    status: Option<watch::Sender<Option<SessionStatus>>>,
+    stop: impl Future<Output = Result<()>>,
+) -> Result<()> {
     ensure!(!password.is_empty(), "enter the network password");
     let operation = RoomOperation::JoinPassword {
         room: network.trim().into(),
         password,
     };
-    open(server, network, operation, status, stop).await
+    open(server, network, operation, encryption, status, stop).await
 }
 
 /// Create a password-protected network and open it with the saved owner identity.
@@ -42,18 +61,40 @@ pub async fn create(
     status: Option<watch::Sender<Option<SessionStatus>>>,
     stop: impl Future<Output = Result<()>>,
 ) -> Result<()> {
+    create_with_encryption(
+        server,
+        network,
+        password,
+        creation_token,
+        Encryption::default(),
+        status,
+        stop,
+    )
+    .await
+}
+
+pub async fn create_with_encryption(
+    server: &str,
+    network: &str,
+    password: String,
+    creation_token: Option<Value32>,
+    encryption: Encryption,
+    status: Option<watch::Sender<Option<SessionStatus>>>,
+    stop: impl Future<Output = Result<()>>,
+) -> Result<()> {
     let operation = RoomOperation::Create {
         room: network.trim().into(),
         creation_token,
         password: Some(password),
     };
-    open(server, network, operation, status, stop).await
+    open(server, network, operation, encryption, status, stop).await
 }
 
 async fn open(
     server: &str,
     network: &str,
     operation: RoomOperation,
+    encryption: Encryption,
     status: Option<watch::Sender<Option<SessionStatus>>>,
     stop: impl Future<Output = Result<()>>,
 ) -> Result<()> {
@@ -61,9 +102,9 @@ async fn open(
     let mut stop = std::pin::pin!(stop);
     let client = tokio::select! {
         result = &mut stop => return result,
-        client = enroll(server, network, operation) => client?,
+        client = enroll(server, network, operation, encryption) => client?,
     };
-    let result = run_session(client, status, stop).await;
+    let result = run_session_with_encryption(client, encryption, status, stop).await;
     if creating {
         result.context("network created, but the tunnel session failed")
     } else {
@@ -71,7 +112,12 @@ async fn open(
     }
 }
 
-async fn enroll(server: &str, network: &str, operation: RoomOperation) -> Result<ClientConfig> {
+async fn enroll(
+    server: &str,
+    network: &str,
+    operation: RoomOperation,
+    encryption: Encryption,
+) -> Result<ClientConfig> {
     let origin = server_url(server)?;
     let network = network.trim();
     validate_name(network)?;
@@ -82,7 +128,7 @@ async fn enroll(server: &str, network: &str, operation: RoomOperation) -> Result
     std::fs::create_dir_all(&profiles).context("create the FerrumNet profile directory")?;
     let path = profile_path(&profiles, &origin, network);
     let client = cached_identity(&path, origin)?;
-    rooms::request(&client, operation).await?;
+    rooms::request_for_encryption(&client, operation, Some(encryption)).await?;
     Ok(client)
 }
 

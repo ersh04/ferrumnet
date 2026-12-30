@@ -8,6 +8,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use ipnet::Ipv4Net;
+use tun_rs::{AsyncDevice, DeviceBuilder};
 use windows_sys::Win32::{
     Foundation::{ERROR_NOT_FOUND, NO_ERROR},
     NetworkManagement::IpHelper::{
@@ -19,7 +20,24 @@ use windows_sys::Win32::{
 };
 
 use super::available_network;
-use crate::protocol::PeerInfo;
+use crate::protocol::{MTU, PeerInfo, Value32};
+
+pub(super) fn open_device(address: Ipv4Addr) -> Result<AsyncDevice> {
+    // A distinct name prevents binding to an adapter owned by another VPN.
+    let name = format!("FerrumNet-{}", &Value32::random()?.to_string()[..12]);
+    let device = DeviceBuilder::new()
+        .name(name)
+        .inherit_enable_state()
+        .build_sync()
+        .context("create FerrumNet Wintun adapter")?;
+    // The overlay MTU is below the IPv6 minimum, so configure only IPv4.
+    device.set_mtu(MTU as u16).context("set Wintun IPv4 MTU")?;
+    device
+        .set_network_address(address, 32, None)
+        .with_context(|| format!("assign {address}/32 to the Wintun adapter"))?;
+    device.enabled(true).context("start Wintun session")?;
+    AsyncDevice::new(device).context("open asynchronous Wintun session")
+}
 
 pub(super) struct RoutePlan {
     pub(super) network: Ipv4Net,

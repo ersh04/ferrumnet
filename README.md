@@ -4,9 +4,18 @@
 
 # FerrumNet
 
-FerrumNet is an open-source IPv4 virtual network for games, local services, and connectivity between computers. It includes a coordinator and a command-line client written in Rust. The coordinator enrolls devices from room invitations, assigns IP addresses, and helps members of shared rooms find one another. Clients connect directly over UDP and encrypt traffic with [BoringTun](https://github.com/cloudflare/boringtun). If the direct path becomes unavailable, clients fall back to standard [DERP](https://github.com/tailscale/tailscale/tree/main/derp) and switch back when UDP recovers.
+FerrumNet is an open-source IPv4 virtual network for games, local services, and connectivity between computers. It includes a coordinator and a command-line client written in Rust. The coordinator enrolls devices from room invitations, assigns IP addresses, and helps members of shared rooms find one another. Clients connect directly over UDP and encrypt traffic with WireGuard through [BoringTun](https://github.com/cloudflare/boringtun) by default. A coordinator can also require the FerrumNet XChaCha20-Poly1305 transport. If the direct path becomes unavailable, clients fall back to standard [DERP](https://github.com/tailscale/tailscale/tree/main/derp) and switch back when UDP recovers.
 
 ## Build
+
+Download prebuilt binaries from **Artifacts** at the bottom of a successful
+[Build and test workflow run](https://github.com/ersh04/ferrumnet/actions/workflows/ci.yml).
+GitHub Actions builds for Linux x64, Windows x64, and both Apple silicon and
+Intel Macs. Each archive contains the CLI client, the coordinator, the desktop
+client, and the example coordinator configuration. The workflow runs on pushes
+and pull requests and can also be started manually.
+
+### Build from source
 
 You need Rust 1.94.1 or later and a system C/C++ toolchain. On Windows, use the MSVC Rust toolchain and install the Desktop development with C++ workload in Visual Studio Build Tools. On macOS, install the Xcode Command Line Tools.
 
@@ -49,12 +58,14 @@ Set the capability again after rebuilding the binary. Launching from your deskto
 sudo ./target/release/ferrumnet-ui
 ```
 
-**Windows (PowerShell as Administrator)**
+**Windows (PowerShell)**
 
 ```powershell
 .\scripts\build-ui.ps1
 .\target\release\ferrumnet-ui.exe
 ```
+
+On Windows, the app requests administrator privileges through UAC when it starts.
 
 Enter the **server address**, **network name**, and **network password**, then select **Connect**. A hostname such as `coord.example.com` uses HTTPS automatically. The client creates a device identity, joins the network, receives an IPv4 address, and starts the tunnel. It reuses that identity when connecting to the same server and network again. Client profiles contain device credentials. The desktop app can save the room password in the operating system credential store.
 
@@ -169,7 +180,7 @@ New room memberships take effect immediately on the server and reach running cli
 
 Each device keeps its address when joining or leaving rooms. Devices can join multiple rooms with the same configuration. A peer appears in a client's network map only when they share at least one room. Room names are case-sensitive and can contain up to 64 bytes. The coordinator supports up to 256 named rooms.
 
-When a device reports a usable MAC address, the coordinator creates a permanent reservation for its room and saved device identity. Leaving and rejoining that room keeps its IP, including across coordinator restarts. Other rooms have their own reservations. FerrumNet sends a room-scoped identifier derived from the MAC address. The original profile's keys authenticate the reservation. Keep a backup of the profile if you need to reinstall the client or move the configuration directory. If no usable MAC address is available, the saved profile still retains its assigned IP. Keep the coordinator's room state file to retain reservations.
+When a device reports a usable MAC address, the coordinator creates a permanent reservation for its room and saved device identity. Leaving and rejoining that room keeps its IP, including across coordinator restarts. Other rooms have their own reservations. FerrumNet sends a room-scoped identifier derived from the MAC address. The original profile keeps its reserved IP. If another profile has valid room credentials and reports the same MAC, it joins with its own IP. Keep a backup of the original profile if you need to reinstall the client or move the configuration directory. If no usable MAC address is available, the saved profile still retains its assigned IP. Keep the coordinator's room state file to retain reservations.
 
 Existing `[[members]]` entries continue to work in the reserved `default` room, and those devices can join named rooms. The original `ferrumnet init --address …` workflow remains available for manual enrollment. Administrators can remove manual members in `server.toml` and restart the coordinator. Keep the room state file when upgrading or restarting the server so that automatic enrollments and their IP addresses persist.
 
@@ -183,13 +194,13 @@ sudo ./target/release/ferrumnet connect coord.example.com game-night
 
 On Linux, the client requires `/dev/net/tun`. On macOS, it creates a system `utun` interface.
 
-On Windows, the x64 MSVC build includes the Wintun driver. Open PowerShell as an administrator.
+On Windows, the x64 MSVC build includes the Wintun driver. The `connect` and `up` commands request administrator privileges through UAC when needed. The elevated client runs in a separate console.
 
 ```powershell
 .\target\release\ferrumnet.exe connect coord.example.com game-night
 ```
 
-To use an existing profile, for example the room owner's profile, run `sudo ./target/release/ferrumnet up --config config/alice.toml`. On Windows, run `.\target\release\ferrumnet.exe up --config config\alice.toml` from the elevated PowerShell window.
+To use an existing profile, for example the room owner's profile, run `sudo ./target/release/ferrumnet up --config config/alice.toml`. On Windows, run `.\target\release\ferrumnet.exe up --config config\alice.toml` from PowerShell.
 
 From Alice's computer, check connectivity to Bob using the IPv4 address shown for Bob in the peer list or the client logs.
 
@@ -198,6 +209,40 @@ ping <bob-ip-address>
 ```
 
 For a game, connect to the hosting peer's FerrumNet address on the game's port. For a local service, use the same IP address with the service's port. If the receiving computer blocks inbound connections, allow the relevant port from the FerrumNet subnet in its firewall. Allow ICMP Echo requests if you use `ping` to test connectivity. Press Ctrl+C to stop the client and close the TUN interface.
+
+## Choose a peer encryption mode
+
+WireGuard is the default. Set the same mode on the coordinator and every
+client when switching a network to XChaCha20-Poly1305.
+
+```sh
+./target/release/ferrumnet-server --config config/server.toml --encryption xchacha20-poly1305
+sudo ./target/release/ferrumnet connect coord.example.com game-night --encryption xchacha20-poly1305
+```
+
+With a saved TOML device profile, pass the flag to `up` instead.
+
+```sh
+sudo ./target/release/ferrumnet up --config config/alice.toml --encryption xchacha20-poly1305
+```
+
+In FerrumNet Desktop, set the **Encryption** slider before connecting. You
+can also preselect the mode with `ferrumnet-ui --encryption xchacha20-poly1305`.
+Saved networks remember their selected mode. On Windows, use the corresponding
+`.exe` binaries and approve the UAC prompt if it appears.
+
+Use `--encryption wireguard` or omit the flag to select WireGuard. A client
+with a different mode is rejected before the tunnel opens. To switch a
+running network, restart the coordinator and reconnect the clients with
+the new mode. Existing rooms and device profiles can be reused.
+
+Both modes support direct UDP and the optional DERP relay. In XChaCha20-Poly1305
+mode, the coordinator distributes session public keys to authorized peers.
+Clients derive directional keys using their device keys and ephemeral
+X25519 keys, then encrypt and authenticate packets with
+[RustCrypto XChaCha20-Poly1305](https://docs.rs/chacha20poly1305/0.10.1/chacha20poly1305/).
+XChaCha20-Poly1305 mode requires FerrumNet clients and changes the peer wire
+format.
 
 ## DERP
 
@@ -273,10 +318,10 @@ Client A  ═ encrypted ═ DERP ═ encrypted ═ Client B
 
 1. The client authenticates over HTTPS and receives its assigned address, the active peers in its rooms, and the DERP policy. The coordinator issues a one-time discovery ticket. The client sends it from the same UDP socket it uses for peer traffic. The coordinator shares the observed UDP endpoint and the client's advertised local addresses with the other peers.
 2. Clients test candidate endpoints with authenticated UDP probes. Each response must come from the endpoint being tested and include the random value from the original probe. Clients keep probing while using the relay so they can return to UDP when it works again.
-3. The client reads IP packets from the TUN interface, selects a peer by destination address, and passes the packets to BoringTun for encryption. An available direct path takes priority. If the client has no verified UDP path and the administrator enabled the relay, DERP forwards the encrypted WireGuard packets.
+3. The client reads IP packets from the TUN interface, selects a peer by destination address, and encrypts the packets with the configured transport. An available direct path takes priority. If the client has no verified UDP path and the administrator enabled the relay, DERP forwards the encrypted peer packets.
 4. After decryption, the client checks that the source IP matches the sending peer's assigned address and that the destination matches the local address before writing the packet to TUN. Each peer can send traffic only from its assigned IP.
 
-The coordinator is trusted to authenticate devices, assign addresses, and associate public keys with devices. Private keys stay on the clients. DERP sees relay connection keys and forwarding metadata. WireGuard encrypts packet contents between the clients.
+The coordinator is trusted to authenticate devices, assign addresses, and associate public keys with devices. Private keys stay on the clients. DERP sees relay connection keys and forwarding metadata. The selected peer transport encrypts packet contents between the clients.
 
 | Module | Responsibility |
 | --- | --- |

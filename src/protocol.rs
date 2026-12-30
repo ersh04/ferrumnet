@@ -23,6 +23,8 @@ pub const MTU: usize = 1184;
 // WireGuard adds a 32-byte transport header/tag and up to 15 bytes of padding.
 pub const MAX_CIPHERTEXT: usize = MTU + 32 + 15;
 pub const MAX_DATAGRAM: usize = MAX_CIPHERTEXT + 33;
+pub(crate) const XCHACHA_OVERHEAD: usize = 8 + 16;
+pub(crate) const ENCRYPTION_HEADER: &str = "x-ferrumnet-encryption";
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -67,11 +69,52 @@ impl<'de> Deserialize<'de> for Value32 {
     }
 }
 
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Eq,
+    Ord,
+    PartialEq,
+    PartialOrd,
+    Serialize,
+    Deserialize,
+    clap::ValueEnum,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum Encryption {
+    #[default]
+    #[serde(rename = "wireguard")]
+    #[value(name = "wireguard")]
+    WireGuard,
+    #[serde(rename = "xchacha20-poly1305")]
+    #[value(name = "xchacha20-poly1305")]
+    XChaCha20Poly1305,
+}
+
+impl Display for Encryption {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str(match self {
+            Self::WireGuard => "WireGuard",
+            Self::XChaCha20Poly1305 => "XChaCha20-Poly1305",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SessionKey {
+    pub public: Value32,
+    pub epoch: Value32,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SyncRequest {
     pub key: Value32,
     pub candidates: Vec<SocketAddrV4>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub xchacha_key: Option<Value32>,
 }
 
 /// Room operations use the same device bearer credential as synchronization.
@@ -133,6 +176,10 @@ pub struct NetworkMap {
     pub rendezvous_port: u16,
     pub ticket: Value32,
     pub derp_url: Option<Url>,
+    #[serde(default)]
+    pub encryption: Encryption,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub xchacha_epoch: Option<Value32>,
     pub peers: Vec<PeerInfo>,
 }
 
@@ -144,6 +191,8 @@ pub struct PeerInfo {
     pub derp_key: Value32,
     pub candidates: Vec<SocketAddrV4>,
     pub discovery_key: Value32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub xchacha_session: Option<SessionKey>,
 }
 
 /// Derive an authenticator scoped to exactly two peers in this coordinator session.
@@ -160,6 +209,7 @@ const OBSERVE: u8 = 1;
 const CHALLENGE: u8 = 2;
 const RESPONSE: u8 = 3;
 const WIREGUARD: u8 = 4;
+const XCHACHA: u8 = 5;
 pub const OBSERVE_LEN: usize = 33;
 const PROBE_LEN: usize = 113;
 
@@ -220,7 +270,11 @@ fn probe_mac(key: Value32, body: &[u8]) -> HmacSha256 {
 
 pub enum Datagram<'a> {
     Probe(Probe),
-    WireGuard { from: Value32, packet: &'a [u8] },
+    Data {
+        encryption: Encryption,
+        from: Value32,
+        packet: &'a [u8],
+    },
 }
 
 pub fn parse_datagram(frame: &[u8]) -> Option<Datagram<'_>> {
@@ -238,18 +292,32 @@ pub fn parse_datagram(frame: &[u8]) -> Option<Datagram<'_>> {
             to: Value32(rest[32..64].try_into().ok()?),
             nonce: rest[64..80].try_into().ok()?,
         })),
-        WIREGUARD if (33 + 32..=MAX_DATAGRAM).contains(&frame.len()) => Some(Datagram::WireGuard {
+        WIREGUARD if (33 + 32..=MAX_DATAGRAM).contains(&frame.len()) => Some(Datagram::Data {
+            encryption: Encryption::WireGuard,
             from: Value32(rest[..32].try_into().ok()?),
             packet: &rest[32..],
         }),
+        XCHACHA
+            if (33 + 20 + XCHACHA_OVERHEAD..=33 + MTU + XCHACHA_OVERHEAD)
+                .contains(&frame.len()) =>
+        {
+            Some(Datagram::Data {
+                encryption: Encryption::XChaCha20Poly1305,
+                from: Value32(rest[..32].try_into().ok()?),
+                packet: &rest[32..],
+            })
+        }
         _ => None,
     }
 }
 
-/// The public sender key is only a lookup hint. BoringTun authenticates the payload.
-pub fn direct_packet(from: Value32, ciphertext: &[u8]) -> Vec<u8> {
+/// The public sender key is a lookup hint for the authenticated transport.
+pub(crate) fn direct_packet(encryption: Encryption, from: Value32, ciphertext: &[u8]) -> Vec<u8> {
     let mut frame = Vec::with_capacity(33 + ciphertext.len());
-    frame.push(WIREGUARD);
+    frame.push(match encryption {
+        Encryption::WireGuard => WIREGUARD,
+        Encryption::XChaCha20Poly1305 => XCHACHA,
+    });
     frame.extend_from_slice(&from.0);
     frame.extend_from_slice(ciphertext);
     frame

@@ -542,16 +542,10 @@ impl Catalog {
                 .values()
                 .any(|key| *key == request.key)
         {
-            let slot = room
-                .hardware_reservations
+            // Other profiles may share a MAC, but each keeps its own assigned address.
+            room.hardware_reservations
                 .entry(mac.to_string())
                 .or_insert(request.key);
-            if *slot != request.key {
-                return Err((
-                    StatusCode::CONFLICT,
-                    "this device has a reserved room address; reconnect with its original profile",
-                ));
-            }
         }
         room.members.insert(request.key);
         Ok(address)

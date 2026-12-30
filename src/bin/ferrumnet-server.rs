@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 use ferrumnet::{
     config::{self, ServerConfig},
     coordinator, init_logging,
-    protocol::Value32,
+    protocol::{Encryption, Value32},
 };
 
 #[derive(Parser)]
@@ -15,6 +15,13 @@ use ferrumnet::{
 struct Args {
     #[arg(long, default_value = "server.toml")]
     config: PathBuf,
+    #[arg(
+        long,
+        value_enum,
+        default_value = "wireguard",
+        help = "Required peer encryption mode"
+    )]
+    encryption: Encryption,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -41,5 +48,5 @@ async fn main() -> Result<()> {
     {
         *path = parent.join(&*path);
     }
-    coordinator::serve(config).await
+    coordinator::serve_with_encryption(config, args.encryption).await
 }

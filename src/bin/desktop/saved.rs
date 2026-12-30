@@ -7,6 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use ferrumnet::protocol::Encryption;
 use serde::{Deserialize, Serialize};
 
 const SERVICE: &str = "org.ferrumnet.desktop";
@@ -15,9 +16,15 @@ const SERVICE: &str = "org.ferrumnet.desktop";
 pub(super) struct Network {
     pub server: String,
     pub name: String,
+    #[serde(default)]
+    pub encryption: Encryption,
 }
 
 impl Network {
+    fn same_network(&self, other: &Self) -> bool {
+        self.server == other.server && self.name == other.name
+    }
+
     fn credential(&self) -> Result<keyring::Entry> {
         keyring::Entry::new(SERVICE, &format!("{} {}", self.server, self.name))
             .context("open the system credential store")
@@ -35,7 +42,12 @@ impl Network {
         self.credential()?
             .set_password(password)
             .context("save network password")?;
-        if !saved.contains(self) {
+        if let Some(previous) = saved.iter_mut().find(|network| network.same_network(self)) {
+            if previous.encryption != self.encryption {
+                previous.encryption = self.encryption;
+                write(&saved)?;
+            }
+        } else {
             saved.push(self.clone());
             saved.sort();
             write(&saved)?;
@@ -50,7 +62,7 @@ impl Network {
             Ok(()) | Err(keyring::Error::NoEntry) => {}
             Err(error) => return Err(error).context("delete saved network password"),
         }
-        saved.retain(|network| network != self);
+        saved.retain(|network| !network.same_network(self));
         write(&saved)?;
         Ok(saved)
     }

@@ -1,4 +1,4 @@
-//! An independent DERP session carrying only BoringTun ciphertext.
+//! An independent DERP session carrying encrypted peer packets.
 
 use std::{future, time::Duration};
 

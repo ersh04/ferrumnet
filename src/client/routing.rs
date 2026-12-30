@@ -7,9 +7,13 @@ use std::net::Ipv4Addr;
 
 use anyhow::{Context, Result};
 use ipnet::Ipv4Net;
-use tun_rs::{AsyncDevice, DeviceBuilder};
+use tun_rs::AsyncDevice;
+#[cfg(not(windows))]
+use tun_rs::DeviceBuilder;
 
-use crate::protocol::{MTU, NetworkMap};
+#[cfg(not(windows))]
+use crate::protocol::MTU;
+use crate::protocol::NetworkMap;
 
 #[derive(Clone, Copy)]
 pub(super) struct AddressMap {
@@ -60,22 +64,17 @@ impl Tunnel {
     }
 
     fn open_device(address: Ipv4Addr, map: AddressMap) -> Result<Self> {
-        let builder = DeviceBuilder::new().mtu(MTU as u16);
         let local = map.to_local(address);
         #[cfg(windows)]
-        let builder = {
-            // A distinct name prevents binding to a Wintun adapter owned by another VPN.
-            let name = format!(
-                "FerrumNet-{}",
-                &crate::protocol::Value32::random()?.to_string()[..12]
-            );
-            builder.name(name).ipv4(local, 32, None)
-        };
+        let device = windows::open_device(local)?;
         #[cfg(not(windows))]
-        let builder = builder.ipv4(local, map.local.prefix_len(), None);
-        let device = builder.build_async().context(
-            "create FerrumNet TUN interface; run with network administration privileges",
-        )?;
+        let device = DeviceBuilder::new()
+            .mtu(MTU as u16)
+            .ipv4(local, map.local.prefix_len(), None)
+            .build_async()
+            .context(
+                "create FerrumNet TUN interface; run with network administration privileges",
+            )?;
         Ok(Self {
             #[cfg(windows)]
             routes: windows::HostRoutes::new(
